@@ -38,8 +38,14 @@ process.on("uncaughtException", (err) => {
 
 // ===================== CONEXIÓN SUPABASE =====================
 
-if (!process.env.SUPABASE_URL || !process.env.SUPABASE_KEY || !process.env.DISCORD_TOKEN) {
-  console.error("❌ Faltan variables de entorno: DISCORD_TOKEN, SUPABASE_URL o SUPABASE_KEY.");
+if (
+  !process.env.SUPABASE_URL ||
+  !process.env.SUPABASE_KEY ||
+  !process.env.DISCORD_TOKEN
+) {
+  console.error(
+    "❌ Faltan variables de entorno: DISCORD_TOKEN, SUPABASE_URL o SUPABASE_KEY."
+  );
   process.exit(1);
 }
 
@@ -78,6 +84,21 @@ const CANALES_CASINO_VIVIDOS_IDS = new Set([
   CANAL_CASINO_VIVIDOS_ID,
   CANAL_MINIJUEGOS_ID,
 ]);
+
+// Opcional en .env: ADMIN_COIN_IDS=id1,id2 (siempre se permite al dueño de la guild)
+const EXTRA_COIN_ADMINS = new Set(
+  (process.env.ADMIN_COIN_IDS || "")
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean)
+);
+
+function puedeGestionarCoinsAdmin(interaction) {
+  if (!interaction.guild) return false;
+  if (interaction.user.id === interaction.guild.ownerId) return true;
+  if (EXTRA_COIN_ADMINS.has(interaction.user.id)) return true;
+  return false;
+}
 
 const COMANDOS_CASINO_Y_VIVIDOS = new Set([
   ".paloma",
@@ -194,7 +215,7 @@ const ITEMS_MERCADO = [
     nombre: "📈 Multiplicador x3 en .diario (7 días)",
     precio: 550,
     descripcion:
-      "Cobrás 150 coins por día en `.diario` en vez de 50 durante 7 días.",
+      "Cobrás 90 coins por día en `.diario` en vez de 30 durante 7 días.",
   },
   {
     id: 3,
@@ -287,6 +308,25 @@ async function aplicarCashbackSiTiene(userId, apuesta) {
 
 // ===================== HELPERS SUPABASE, TARRITOS Y VIVIDOS =====================
 
+function normalizarSaldoRpc(data, fallbackUserId) {
+  if (typeof data === "number" && !Number.isNaN(data)) return data;
+  if (
+    typeof data === "string" &&
+    data.trim() !== "" &&
+    !Number.isNaN(Number(data))
+  ) {
+    return Number(data);
+  }
+  if (data && typeof data === "object") {
+    const val =
+      data.nuevo_saldo ?? data.coins ?? data.saldo ?? data.result ?? null;
+    if (val !== null && val !== undefined && !Number.isNaN(Number(val))) {
+      return Number(val);
+    }
+  }
+  return fallbackUserId ? obtenerSaldoVividos(fallbackUserId) : 0;
+}
+
 async function obtenerSaldoVividos(userId) {
   const { data, error } = await supabase
     .from("vividos_usuarios")
@@ -324,12 +364,12 @@ async function obtenerDatosTarritoVividos(userId) {
 
 async function modificarCoinsVividos(userId, delta) {
   const { data, error } = await supabase.rpc("vividos_modificar_coins", {
-    p_user_id: userId,
-    p_cantidad: delta,
+    p_user_id: String(userId),
+    p_cantidad: Number(delta),
   });
 
   if (error) throw error;
-  return Number(data);
+  return await normalizarSaldoRpc(data, userId);
 }
 
 async function registrarResultadoVividos(userId, gano) {
@@ -657,110 +697,131 @@ async function cerrarSalaVivido(canalDestino, usuario) {
 }
 
 // ===================== HELPERS LA PALOMA (.PALOMA) =====================
+// Pista de 12 tramos tipo carril/recorrido:
+// - Cada tramo avanzado aumenta el multiplicador progresivamente.
+// - Muestra la tira de casillas (🟩 avanzados, 💥 choque/espanto, ⬜ restantes).
+// - Incluye botón de avanzar carril/tramo y botón "💰 Retirar".
 
-const TOTAL_TRAMOS_PALOMA = 5;
-const MULTIPLICADORES_PALOMA = [1, 1.4, 1.95, 2.75, 3.9, 5.5];
-const CARRILES_PALOMA = ["🌳 Copa de los árboles", "⚡ Cables", "🏙️ Azoteas"];
+const TOTAL_TRAMOS_PALOMA = 12;
+const MULTIPLICADORES_PALOMA = [
+  1, 1.18, 1.38, 1.62, 1.9, 2.25, 2.68, 3.2, 3.85, 4.65, 5.65, 6.9, 8.4,
+];
 
-function crearEmbedPaloma(partida, estado = "ACTIVA", textoExtra = "") {
-  const tramoActual = partida.tramoActual;
-  const multActual = MULTIPLICADORES_PALOMA[tramoActual] || 1;
-  const cobroActual =
-    tramoActual > 0 ? Math.max(1, Math.round(partida.monto * multActual)) : 0;
+function calcularCobroPaloma(monto, tramosCompletados) {
+  if (tramosCompletados <= 0) return 0;
+  const mult =
+    MULTIPLICADORES_PALOMA[
+      Math.min(tramosCompletados, MULTIPLICADORES_PALOMA.length - 1)
+    ] || 1;
+  return Math.max(1, Math.round(monto * mult));
+}
 
-  const casilleros = [];
+function construirTiraPaloma(partida, estado = "ACTIVA") {
+  const casillas = [];
   for (let i = 1; i <= TOTAL_TRAMOS_PALOMA; i++) {
-    const multTramo = MULTIPLICADORES_PALOMA[i];
-    if (i < tramoActual) {
-      casilleros.push(`🕊️ Tramo ${i} — *Esquivado* (**x${multTramo}**)`);
-    } else if (i === tramoActual) {
-      casilleros.push(`🎯 Tramo ${i} — *La paloma está acá* (**x${multTramo}**)`);
-    } else if (estado === "ACTIVA" && i === tramoActual + 1) {
-      casilleros.push(`🏹 Tramo ${i} — *Siguiente avance* (**x${multTramo}**)`);
+    if (i <= partida.tramoActual) {
+      casillas.push("🟩");
+    } else if (estado === "PERDIO" && i === partida.tramoActual + 1) {
+      casillas.push("💥");
     } else {
-      casilleros.push(`⬜ Tramo ${i} — (**x${multTramo}**)`);
+      casillas.push("⬜");
     }
   }
+  return casillas.join("");
+}
 
-  let color = 0x9b59b6;
-  let titulo = "🕊️ LA PALOMA Y LOS GOMERAZOS — VIVIDOS";
+function crearEmbedPaloma(
+  partida,
+  estado = "ACTIVA",
+  encabezadoAccion = "",
+  saldoActual = null
+) {
+  const cobroActual = calcularCobroPaloma(partida.monto, partida.tramoActual);
+  const cobroMaximo = calcularCobroPaloma(
+    partida.monto,
+    TOTAL_TRAMOS_PALOMA
+  );
+  const tira = construirTiraPaloma(partida, estado);
+
+  let color = 0xe74c3c;
+  let titulo = "🕊️ Paloma • Carril";
+
   if (estado === "COBRADO") {
     color = 0x2ecc71;
-    titulo = "💰 LA PALOMA — COBRO REALIZADO";
-  } else if (estado === "GOMERAZO") {
+    titulo = "🕊️ Paloma • Cobrado";
+  } else if (estado === "PERDIO") {
     color = 0xe74c3c;
-    titulo = "💥 LA PALOMA — ¡TE PEGARON UN GOMERAZO!";
+    titulo = "🕊️ Paloma • Carril";
   } else if (estado === "EXPIRADA") {
     color = 0x95a5a6;
-    titulo = "⌛ LA PALOMA — TIEMPO AGOTADO";
+    titulo = "🕊️ Paloma • Tiempo agotado";
+  } else {
+    color = 0x9b59b6;
+  }
+
+  const lineas = [];
+  if (encabezadoAccion) {
+    lineas.push(encabezadoAccion);
+  }
+  lineas.push(`Apuesta: **${partida.monto.toLocaleString("es-AR")}** 🪙`);
+  lineas.push("");
+  lineas.push(tira);
+  lineas.push("");
+
+  if (estado === "PERDIO") {
+    const tramosRestantes = TOTAL_TRAMOS_PALOMA - partida.tramoActual;
+    lineas.push(`💸 Perdiste **${partida.monto.toLocaleString("es-AR")}** 🪙.`);
+    lineas.push(
+      `😫 Los **${tramosRestantes}** tramos restantes habrían pagado hasta **${cobroMaximo.toLocaleString("es-AR")}** 🪙.`
+    );
+  } else if (estado === "COBRADO") {
+    lineas.push(
+      `💰 Retiraste **+${cobroActual.toLocaleString("es-AR")}** 🪙 (Tramo **${partida.tramoActual}/${TOTAL_TRAMOS_PALOMA}**).`
+    );
+  } else {
+    lineas.push(
+      `📈 Tramo: **${partida.tramoActual}/${TOTAL_TRAMOS_PALOMA}** • Cobro actual: **${cobroActual.toLocaleString("es-AR")}** 🪙`
+    );
+  }
+
+  if (saldoActual !== null && saldoActual !== undefined) {
+    lineas.push(`🪙 Saldo: **${Number(saldoActual).toLocaleString("es-AR")}** 🪙`);
   }
 
   return new EmbedBuilder()
     .setColor(color)
     .setTitle(titulo)
-    .setDescription(
-      `👤 **Jugador:** <@${partida.userId}>\n` +
-        `💵 **Apuesta inicial:** **${partida.monto.toLocaleString("es-AR")} coins**\n` +
-        `📍 **Tramo:** **${tramoActual}** / ${TOTAL_TRAMOS_PALOMA}\n` +
-        `📈 **Multiplicador actual:** **x${multActual}**\n` +
-        `🪙 **Cobro disponible:** **${cobroActual.toLocaleString("es-AR")} coins**\n\n` +
-        `${casilleros.join("\n")}` +
-        (textoExtra ? `\n\n${textoExtra}` : "")
-    )
+    .setDescription(lineas.join("\n"))
     .setThumbnail(COINS_IMAGE_URL)
-    .setFooter({ text: "VAGANCIA • Minijuegos de Vividos" });
+    .setFooter({ text: "VAGANCIA • La Paloma" });
 }
 
 function componentesPaloma(partida, bloquearTodo = false) {
-  const tramoActual = partida.tramoActual;
-  const multActual = MULTIPLICADORES_PALOMA[tramoActual] || 1;
-  const cobroActual =
-    tramoActual > 0 ? Math.max(1, Math.round(partida.monto * multActual)) : 0;
+  const cobroActual = calcularCobroPaloma(partida.monto, partida.tramoActual);
+  const sinTramos = partida.tramoActual <= 0;
+  const completo = partida.tramoActual >= TOTAL_TRAMOS_PALOMA;
 
-  const rowRutas = new ActionRowBuilder().addComponents(
-    new ButtonBuilder()
-      .setCustomId("paloma_carril_0")
-      .setLabel("Árboles")
-      .setEmoji("🌳")
-      .setStyle(ButtonStyle.Primary)
-      .setDisabled(bloquearTodo || tramoActual >= TOTAL_TRAMOS_PALOMA),
+  return [
+    new ActionRowBuilder().addComponents(
+      new ButtonBuilder()
+        .setCustomId("paloma_avanzar")
+        .setLabel("Avanzar")
+        .setEmoji("🕊️")
+        .setStyle(ButtonStyle.Primary)
+        .setDisabled(bloquearTodo || completo),
 
-    new ButtonBuilder()
-      .setCustomId("paloma_carril_1")
-      .setLabel("Cables")
-      .setEmoji("⚡")
-      .setStyle(ButtonStyle.Primary)
-      .setDisabled(bloquearTodo || tramoActual >= TOTAL_TRAMOS_PALOMA),
-
-    new ButtonBuilder()
-      .setCustomId("paloma_carril_2")
-      .setLabel("Azoteas")
-      .setEmoji("🏙️")
-      .setStyle(ButtonStyle.Primary)
-      .setDisabled(bloquearTodo || tramoActual >= TOTAL_TRAMOS_PALOMA)
-  );
-
-  const rowAcciones = new ActionRowBuilder().addComponents(
-    new ButtonBuilder()
-      .setCustomId("paloma_cobrar")
-      .setLabel(
-        tramoActual > 0
-          ? `Cobrar (${cobroActual.toLocaleString("es-AR")} coins)`
-          : "Avanzá 1 tramo para cobrar"
-      )
-      .setEmoji("💰")
-      .setStyle(ButtonStyle.Success)
-      .setDisabled(bloquearTodo || tramoActual === 0),
-
-    new ButtonBuilder()
-      .setCustomId("paloma_retirarse")
-      .setLabel("Retirarse")
-      .setEmoji("🏳️")
-      .setStyle(ButtonStyle.Danger)
-      .setDisabled(bloquearTodo)
-  );
-
-  return [rowRutas, rowAcciones];
+      new ButtonBuilder()
+        .setCustomId("paloma_retirar")
+        .setLabel(
+          sinTramos
+            ? "Retirar"
+            : `Retirar (${cobroActual.toLocaleString("es-AR")})`
+        )
+        .setEmoji("💰")
+        .setStyle(ButtonStyle.Success)
+        .setDisabled(bloquearTodo || sinTramos)
+    ),
+  ];
 }
 
 // ===================== HELPERS ESCALERAS (.ESCALERAS) =====================
@@ -1690,14 +1751,14 @@ client.on("messageCreate", async (message) => {
       );
       if (tienePartidaActiva) {
         return message.reply(
-          "⚠️ Ya tenés una partida de **La Paloma** abierta. Terminala o cobrala primero."
+          "⚠️ Ya tenés una partida de **La Paloma** abierta. Terminala o retirá primero."
         );
       }
 
       const monto = parseInt(rawArgs[1], 10);
       if (!monto || isNaN(monto) || monto < 10 || monto > 5000) {
         return message.reply(
-          "⚠️ Uso correcto: `.paloma <monto>` (apuesta entre **10** y **5.000 coins**). Ejemplo: `.paloma 150`"
+          "⚠️ Uso correcto: `.paloma <monto>` (apuesta entre **10** y **5.000 coins**). Ejemplo: `.paloma 100`"
         );
       }
 
@@ -1738,7 +1799,7 @@ client.on("messageCreate", async (message) => {
           crearEmbedPaloma(
             partida,
             "ACTIVA",
-            "👉 Elegí por dónde avanzar al **Tramo 1** (en cada tramo hay 2 rutas libres y 1 con gomerazo)."
+            `🕊️ <@${message.author.id}> soltó la paloma en el carril.`
           ),
         ],
         components: componentesPaloma(partida, false),
@@ -1754,16 +1815,12 @@ client.on("messageCreate", async (message) => {
 
           const reembolso =
             actual.tramoActual > 0
-              ? Math.max(
-                  1,
-                  Math.round(
-                    actual.monto * MULTIPLICADORES_PALOMA[actual.tramoActual]
-                  )
-                )
+              ? calcularCobroPaloma(actual.monto, actual.tramoActual)
               : actual.monto;
 
+          let saldoPost = 0;
           try {
-            await modificarCoinsVividos(actual.userId, reembolso);
+            saldoPost = await modificarCoinsVividos(actual.userId, reembolso);
           } catch (e) {
             console.error("Error reembolsando .paloma por timeout:", e);
           }
@@ -1774,7 +1831,8 @@ client.on("messageCreate", async (message) => {
                 crearEmbedPaloma(
                   actual,
                   "EXPIRADA",
-                  `⌛ Se acabó el tiempo. Se devolvieron **${reembolso.toLocaleString("es-AR")} coins** a <@${actual.userId}>.`
+                  `⌛ Se devolvieron **${reembolso.toLocaleString("es-AR")}** 🪙 a <@${actual.userId}>.`,
+                  saldoPost
                 ),
               ],
               components: componentesPaloma(actual, true),
@@ -1835,6 +1893,7 @@ client.on("messageCreate", async (message) => {
         monto,
         pisoActual: 0,
         finalizada: false,
+        bloqueadaAccion: false,
         timeoutId: null,
       };
 
@@ -2878,7 +2937,7 @@ client.on("messageCreate", async (message) => {
       return;
     }
 
-    // ===================== .LABURO =====================
+    // ===================== .LABURO (60 BASE / 120 CON ETIQUETA VG) =====================
 
     if (comando === ".laburo") {
       const ahora = Date.now();
@@ -2903,7 +2962,7 @@ client.on("messageCreate", async (message) => {
         message.guild.id
       );
 
-      const recompensa = tieneTagVg ? 200 : 100;
+      const recompensa = tieneTagVg ? 120 : 60;
       const frase =
         LABUROS_VAGANCIA[randomInt(0, LABUROS_VAGANCIA.length)];
 
@@ -2931,7 +2990,7 @@ client.on("messageCreate", async (message) => {
         )
         .setDescription(
           `🛠️ ${frase} **+${recompensa.toLocaleString("es-AR")} coins**, <@${message.author.id}>.\n\n` +
-            `🏷️ **Etiqueta VG:** ${tieneTagVg ? "✅ Activa (x2)" : "❌ No detectada (base 100)"}\n` +
+            `🏷️ **Etiqueta VG:** ${tieneTagVg ? "✅ Activa (120 coins)" : "❌ No detectada (60 coins)"}\n` +
             `💰 **Saldo actual:** **${nuevoSaldo.toLocaleString("es-AR")} coins**\n` +
             `⏳ **Próximo laburo:** en **6h**`
         )
@@ -2943,7 +3002,7 @@ client.on("messageCreate", async (message) => {
       });
     }
 
-    // ===================== .DIARIO =====================
+    // ===================== .DIARIO (30 BASE / 90 CON MULTIPLICADOR X3) =====================
 
     if (comando === ".diario") {
       const usuarioActualizado = await client.users
@@ -2966,7 +3025,7 @@ client.on("messageCreate", async (message) => {
 
       const tieneMultiX3 =
         (multiDiarioX3.get(message.author.id) || 0) > Date.now();
-      const recompensaDiaria = tieneMultiX3 ? 150 : 50;
+      const recompensaDiaria = tieneMultiX3 ? 90 : 30;
 
       const { data, error } = await supabase.rpc("vividos_reclamar_diario", {
         p_user_id: message.author.id,
@@ -3452,12 +3511,12 @@ client.on("interactionCreate", async (interaction) => {
     // ===================== COMANDOS SLASH =====================
 
     if (interaction.isChatInputCommand()) {
-      // --- DAR COINS (SOLO DUEÑO DEL SERVIDOR) ---
+      // --- DAR COINS ---
       if (interaction.commandName === "darcoins") {
-        if (interaction.user.id !== interaction.guild.ownerId) {
+        if (!puedeGestionarCoinsAdmin(interaction)) {
           return interaction.reply({
             content:
-              "⛔ Este comando solo puede usarlo el **dueño del servidor**.",
+              "⛔ Este comando solo puede usarlo el **dueño del servidor** (o un ID autorizado en `ADMIN_COIN_IDS`).",
             ephemeral: true,
           });
         }
@@ -3473,33 +3532,22 @@ client.on("interactionCreate", async (interaction) => {
           });
         }
 
-        const { data: nuevoSaldo, error } = await supabase.rpc(
-          "vividos_modificar_coins",
-          {
-            p_user_id: targetUser.id,
-            p_cantidad: cantidad,
-          }
+        const nuevoSaldo = await modificarCoinsVividos(
+          targetUser.id,
+          cantidad
         );
-
-        if (error) {
-          console.error("Error dando coins:", error);
-          return interaction.reply({
-            content: "❌ Error al actualizar las coins en Supabase.",
-            ephemeral: true,
-          });
-        }
 
         return interaction.reply({
           content: `🪙 Se agregaron **${cantidad.toLocaleString("es-AR")} coins** a <@${targetUser.id}>.\n💰 Saldo actual: **${nuevoSaldo.toLocaleString("es-AR")} coins**.`,
         });
       }
 
-      // --- QUITAR COINS (SOLO DUEÑO DEL SERVIDOR) ---
+      // --- QUITAR COINS ---
       if (interaction.commandName === "quitarcoins") {
-        if (interaction.user.id !== interaction.guild.ownerId) {
+        if (!puedeGestionarCoinsAdmin(interaction)) {
           return interaction.reply({
             content:
-              "⛔ Este comando solo puede usarlo el **dueño del servidor**.",
+              "⛔ Este comando solo puede usarlo el **dueño del servidor** (o un ID autorizado en `ADMIN_COIN_IDS`).",
             ephemeral: true,
           });
         }
@@ -3515,33 +3563,22 @@ client.on("interactionCreate", async (interaction) => {
           });
         }
 
-        const { data: nuevoSaldo, error } = await supabase.rpc(
-          "vividos_modificar_coins",
-          {
-            p_user_id: targetUser.id,
-            p_cantidad: -Math.abs(cantidad),
-          }
+        const nuevoSaldo = await modificarCoinsVividos(
+          targetUser.id,
+          -Math.abs(cantidad)
         );
-
-        if (error) {
-          console.error("Error quitando coins:", error);
-          return interaction.reply({
-            content: "❌ Error al descontar las coins en Supabase.",
-            ephemeral: true,
-          });
-        }
 
         return interaction.reply({
           content: `🪙 Se quitaron **${cantidad.toLocaleString("es-AR")} coins** a <@${targetUser.id}>.\n💰 Saldo actual: **${nuevoSaldo.toLocaleString("es-AR")} coins**.`,
         });
       }
 
-      // --- RESETEAR TODAS LAS COINS (SOLO DUEÑO DEL SERVIDOR) ---
+      // --- RESETEAR TODAS LAS COINS ---
       if (interaction.commandName === "resetcoins") {
-        if (interaction.user.id !== interaction.guild.ownerId) {
+        if (!puedeGestionarCoinsAdmin(interaction)) {
           return interaction.reply({
             content:
-              "⛔ Este comando solo puede usarlo el **dueño del servidor**.",
+              "⛔ Este comando solo puede usarlo el **dueño del servidor** (o un ID autorizado en `ADMIN_COIN_IDS`).",
             ephemeral: true,
           });
         }
@@ -3578,10 +3615,10 @@ client.on("interactionCreate", async (interaction) => {
 
       // --- SORTEO /REWARDS ---
       if (interaction.commandName === "rewards") {
-        if (interaction.user.id !== interaction.guild.ownerId) {
+        if (!puedeGestionarCoinsAdmin(interaction)) {
           return interaction.reply({
             content:
-              "⛔ Este comando solo puede usarlo el **dueño del servidor**.",
+              "⛔ Este comando solo puede usarlo el **dueño del servidor** (o un ID autorizado en `ADMIN_COIN_IDS`).",
             ephemeral: true,
           });
         }
@@ -3734,15 +3771,17 @@ client.on("interactionCreate", async (interaction) => {
 
             const resultadosAcreditacion = [];
             for (const ganadorId of ganadoresIds) {
-              const { data: nuevoSaldo, error } = await supabase.rpc(
-                "vividos_modificar_coins",
-                {
-                  p_user_id: ganadorId,
-                  p_cantidad: sorteoActual.premioCoins,
-                }
-              );
-
-              if (error) {
+              try {
+                const nuevoSaldo = await modificarCoinsVividos(
+                  ganadorId,
+                  sorteoActual.premioCoins
+                );
+                resultadosAcreditacion.push({
+                  id: ganadorId,
+                  ok: true,
+                  saldo: typeof nuevoSaldo === "number" ? nuevoSaldo : null,
+                });
+              } catch (error) {
                 console.error(
                   `Error acreditando premio de /rewards a ${ganadorId}:`,
                   error
@@ -3751,12 +3790,6 @@ client.on("interactionCreate", async (interaction) => {
                   id: ganadorId,
                   ok: false,
                   saldo: null,
-                });
-              } else {
-                resultadosAcreditacion.push({
-                  id: ganadorId,
-                  ok: true,
-                  saldo: typeof nuevoSaldo === "number" ? nuevoSaldo : null,
                 });
               }
             }
@@ -4061,7 +4094,7 @@ client.on("interactionCreate", async (interaction) => {
           case 2:
             multiDiarioX3.set(userId, ahora + 7 * 24 * 60 * 60 * 1000);
             detalleActivacion =
-              "📈 Durante los próximos **7 días**, cada `.diario` te dará **150 coins** (x3).";
+              "📈 Durante los próximos **7 días**, cada `.diario` te dará **90 coins** (x3).";
             break;
           case 3:
             boosterSlotsDados.add(userId);
@@ -4093,9 +4126,8 @@ client.on("interactionCreate", async (interaction) => {
     // ===================== BOTONES LA PALOMA (.paloma) =====================
 
     if (
-      interaction.customId.startsWith("paloma_carril_") ||
-      interaction.customId === "paloma_cobrar" ||
-      interaction.customId === "paloma_retirarse"
+      interaction.customId === "paloma_avanzar" ||
+      interaction.customId === "paloma_retirar"
     ) {
       const partida = palomasActivas.get(interaction.message.id);
       if (!partida || partida.finalizada) {
@@ -4118,51 +4150,11 @@ client.on("interactionCreate", async (interaction) => {
       partida.bloqueadaAccion = true;
 
       try {
-        if (interaction.customId === "paloma_retirarse") {
-          partida.finalizada = true;
-          clearTimeout(partida.timeoutId);
-          palomasActivas.delete(interaction.message.id);
-
-          const devolucion =
-            partida.tramoActual > 0
-              ? Math.max(
-                  1,
-                  Math.round(
-                    partida.monto * MULTIPLICADORES_PALOMA[partida.tramoActual]
-                  )
-                )
-              : partida.monto;
-
-          let nuevoSaldo = 0;
-          try {
-            nuevoSaldo = await modificarCoinsVividos(
-              partida.userId,
-              devolucion
-            );
-          } catch (err) {
-            console.error(
-              "Error devolviendo coins al retirarse en .paloma:",
-              err
-            );
-          }
-
-          return interaction.update({
-            embeds: [
-              crearEmbedPaloma(
-                partida,
-                "COBRADO",
-                `🏳️ La paloma bajó a descansar y cobraste **+${devolucion.toLocaleString("es-AR")} coins**.\n💰 **Saldo actual:** **${nuevoSaldo.toLocaleString("es-AR")} coins**`
-              ),
-            ],
-            components: componentesPaloma(partida, true),
-          });
-        }
-
-        if (interaction.customId === "paloma_cobrar") {
-          if (partida.tramoActual === 0) {
+        if (interaction.customId === "paloma_retirar") {
+          if (partida.tramoActual <= 0) {
+            partida.bloqueadaAccion = false;
             return interaction.reply({
-              content:
-                "⚠️ Tenés que superar al menos 1 tramo con la paloma para poder cobrar.",
+              content: "⚠️ Avanzá al menos 1 tramo para poder retirar.",
               ephemeral: true,
             });
           }
@@ -4171,10 +4163,9 @@ client.on("interactionCreate", async (interaction) => {
           clearTimeout(partida.timeoutId);
           palomasActivas.delete(interaction.message.id);
 
-          const multCobro = MULTIPLICADORES_PALOMA[partida.tramoActual];
-          const premioCobro = Math.max(
-            1,
-            Math.round(partida.monto * multCobro)
+          const premioCobro = calcularCobroPaloma(
+            partida.monto,
+            partida.tramoActual
           );
 
           let nuevoSaldo = 0;
@@ -4185,9 +4176,9 @@ client.on("interactionCreate", async (interaction) => {
             );
             await registrarResultadoVividos(partida.userId, true);
           } catch (err) {
-            console.error("Error acreditando cobro en .paloma:", err);
+            console.error("Error acreditando retiro en .paloma:", err);
             return interaction.reply({
-              content: "❌ Hubo un error al acreditar tu premio en Supabase.",
+              content: "❌ Hubo un error al acreditar tu retiro en Supabase.",
               ephemeral: true,
             });
           }
@@ -4197,33 +4188,20 @@ client.on("interactionCreate", async (interaction) => {
               crearEmbedPaloma(
                 partida,
                 "COBRADO",
-                `💰 Cobraste **+${premioCobro.toLocaleString("es-AR")} coins** (x${multCobro}).\n💰 **Saldo actual:** **${nuevoSaldo.toLocaleString("es-AR")} coins**`
+                `💰 <@${partida.userId}> retiró **+${premioCobro.toLocaleString("es-AR")}** 🪙.`,
+                nuevoSaldo
               ),
             ],
             components: componentesPaloma(partida, true),
           });
         }
 
-        const carrilIdx = parseInt(
-          interaction.customId.replace("paloma_carril_", ""),
-          10
-        );
-        if (
-          isNaN(carrilIdx) ||
-          carrilIdx < 0 ||
-          carrilIdx >= CARRILES_PALOMA.length
-        ) {
-          return interaction.reply({
-            content: "⚠️ Ruta inválida.",
-            ephemeral: true,
-          });
-        }
+        // Probabilidad de choque/espanto crece suavemente con cada tramo (base ~22%, tope ~52%)
+        const probChoque = Math.min(52, 22 + partida.tramoActual * 3);
+        const choco = randomInt(0, 100) < probChoque;
+        const siguienteTramo = partida.tramoActual + 1;
 
-        const gomerazoIdx = randomInt(0, CARRILES_PALOMA.length);
-        const lePegoGomerazo = carrilIdx === gomerazoIdx;
-        const nombreCarril = CARRILES_PALOMA[carrilIdx];
-
-        if (lePegoGomerazo) {
+        if (choco) {
           partida.finalizada = true;
           clearTimeout(partida.timeoutId);
           palomasActivas.delete(interaction.message.id);
@@ -4236,38 +4214,38 @@ client.on("interactionCreate", async (interaction) => {
               partida.monto
             );
             if (devuelto > 0) {
-              textoCashback = `\n🎟️ **Seguro Cashback 50%:** recuperaste **+${devuelto.toLocaleString("es-AR")} coins**.`;
+              textoCashback = `\n🎟️ Seguro Cashback 50%: **+${devuelto.toLocaleString("es-AR")}** 🪙.`;
             }
             saldoFinal = await obtenerSaldoVividos(partida.userId);
             await registrarResultadoVividos(partida.userId, false);
           } catch (err) {
-            console.error(
-              "Error consultando saldo tras gomerazo en .paloma:",
-              err
-            );
+            console.error("Error consultando saldo al perder en .paloma:", err);
           }
 
           return interaction.update({
             embeds: [
               crearEmbedPaloma(
                 partida,
-                "GOMERAZO",
-                `💥 **¡LE PEGARON UN GOMERAZO!** Fuiste por **${nombreCarril}** en el tramo **${partida.tramoActual + 1}** y perdiste **${partida.monto.toLocaleString("es-AR")} coins**.${textoCashback}\n💰 **Saldo actual:** **${saldoFinal.toLocaleString("es-AR")} coins**`
+                "PERDIO",
+                `💥 Te chocaste / espantaste en el tramo **${siguienteTramo}**.${textoCashback}`,
+                saldoFinal
               ),
             ],
             components: componentesPaloma(partida, true),
           });
         }
 
-        partida.tramoActual += 1;
+        partida.tramoActual = siguienteTramo;
 
         if (partida.tramoActual >= TOTAL_TRAMOS_PALOMA) {
           partida.finalizada = true;
           clearTimeout(partida.timeoutId);
           palomasActivas.delete(interaction.message.id);
 
-          const multMax = MULTIPLICADORES_PALOMA[TOTAL_TRAMOS_PALOMA];
-          const premioMax = Math.max(1, Math.round(partida.monto * multMax));
+          const premioMax = calcularCobroPaloma(
+            partida.monto,
+            TOTAL_TRAMOS_PALOMA
+          );
 
           let nuevoSaldo = 0;
           try {
@@ -4285,25 +4263,20 @@ client.on("interactionCreate", async (interaction) => {
               crearEmbedPaloma(
                 partida,
                 "COBRADO",
-                `🏆 **¡LA PALOMA CRUZÓ LOS ${TOTAL_TRAMOS_PALOMA} TRAMOS SIN UN GOMERAZO!** Cobro automático de **+${premioMax.toLocaleString("es-AR")} coins** (x${multMax}).\n💰 **Saldo actual:** **${nuevoSaldo.toLocaleString("es-AR")} coins**`
+                `🏆 Completaste los **${TOTAL_TRAMOS_PALOMA}** tramos y cobraste **+${premioMax.toLocaleString("es-AR")}** 🪙.`,
+                nuevoSaldo
               ),
             ],
             components: componentesPaloma(partida, true),
           });
         }
 
-        const multActual = MULTIPLICADORES_PALOMA[partida.tramoActual];
-        const cobroActual = Math.max(
-          1,
-          Math.round(partida.monto * multActual)
-        );
-
         return interaction.update({
           embeds: [
             crearEmbedPaloma(
               partida,
               "ACTIVA",
-              `🕊️ Esquivaste el gomerazo yendo por **${nombreCarril}** (**x${multActual}**). Ya podés cobrar **${cobroActual.toLocaleString("es-AR")} coins** o volar al **Tramo ${partida.tramoActual + 1}**.`
+              `🕊️ Avanzaste al tramo **${partida.tramoActual}/${TOTAL_TRAMOS_PALOMA}**.`
             ),
           ],
           components: componentesPaloma(partida, false),
@@ -4386,6 +4359,7 @@ client.on("interactionCreate", async (interaction) => {
 
         if (interaction.customId === "escalera_cobrar") {
           if (partida.pisoActual === 0) {
+            partida.bloqueadaAccion = false;
             return interaction.reply({
               content: "⚠️ Tenés que subir al menos 1 piso para poder cobrar.",
               ephemeral: true,
@@ -4438,6 +4412,7 @@ client.on("interactionCreate", async (interaction) => {
           puertaIdx < 0 ||
           puertaIdx >= PUERTAS_POR_PISO
         ) {
+          partida.bloqueadaAccion = false;
           return interaction.reply({
             content: "⚠️ Puerta inválida.",
             ephemeral: true,
@@ -4563,7 +4538,7 @@ client.on("interactionCreate", async (interaction) => {
           });
         }
 
-        const esDueno = interaction.user.id === interaction.guild.ownerId;
+        const esDueno = puedeGestionarCoinsAdmin(interaction);
         if (interaction.user.id !== partida.creadorId && !esDueno) {
           return interaction.reply({
             content:
@@ -4895,6 +4870,7 @@ client.on("interactionCreate", async (interaction) => {
 
         if (interaction.customId === "minas_cobrar") {
           if (partida.descubiertas.length === 0) {
+            partida.bloqueadaAccion = false;
             return interaction.reply({
               content:
                 "⚠️ Tenés que abrir al menos 1 casilla segura para cobrar.",
@@ -4952,6 +4928,7 @@ client.on("interactionCreate", async (interaction) => {
           casillaIdx >= TOTAL_CASILLAS_MINAS ||
           partida.descubiertas.includes(casillaIdx)
         ) {
+          partida.bloqueadaAccion = false;
           return interaction.reply({
             content: "⚠️ Esa casilla ya fue abierta.",
             ephemeral: true,
@@ -5292,7 +5269,7 @@ client.on("interactionCreate", async (interaction) => {
           duelo.monto
         );
         if (devueltoPerdedor > 0) {
-          textoCashbackPerdedor = `\n🎟️ **Seguro Cashback 50%:** <@${perdedorId}> recuperó **+${devueltoPerdedor.toLocaleString("es-AR")} coins**.`;
+          textoCashbackPerdedor = `\n🎟️ **Seguro Cashback 50%:** <@${perdedorId}> recuperó **+${devueltoPerded.toLocaleString("es-AR")} coins**.`;
         }
         await registrarResultadoVividos(ganadorId, true);
         await registrarResultadoVividos(perdedorId, false);
@@ -5649,7 +5626,7 @@ client.on("interactionCreate", async (interaction) => {
           partida.monto
         );
         if (devueltoPerdedor > 0) {
-          textoCashbackPerdedor = `\n🎟️ **Seguro Cashback 50%:** <@${perdedorId}> recuperó **+${devueltoPerdedor.toLocaleString("es-AR")} coins**.`;
+          textoCashbackPerdedor = `\n🎟️ **Seguro Cashback 50%:** <@${perdedorId}> recuperó **+${devueltoPerded.toLocaleString("es-AR")} coins**.`;
         }
         await registrarResultadoVividos(ganadorId, true);
         await registrarResultadoVividos(perdedorId, false);
@@ -5725,10 +5702,10 @@ client.on("interactionCreate", async (interaction) => {
         .catch(() => {});
     }
 
-    // ===================== CONFIRMAR / CANCELAR RESET DE COINS (SOLO DUEÑO) =====================
+    // ===================== CONFIRMAR / CANCELAR RESET DE COINS =====================
 
     if (interaction.customId === "confirmar_reset_coins") {
-      if (interaction.user.id !== interaction.guild.ownerId) {
+      if (!puedeGestionarCoinsAdmin(interaction)) {
         return interaction.reply({
           content:
             "⛔ Solo el **dueño del servidor** puede confirmar este reseteo.",
@@ -5781,7 +5758,7 @@ client.on("interactionCreate", async (interaction) => {
     }
 
     if (interaction.customId === "cancelar_reset_coins") {
-      if (interaction.user.id !== interaction.guild.ownerId) {
+      if (!puedeGestionarCoinsAdmin(interaction)) {
         return interaction.reply({
           content: "⛔ Solo el **dueño del servidor** puede usar este botón.",
           ephemeral: true,
@@ -5911,7 +5888,7 @@ client.on("interactionCreate", async (interaction) => {
       interaction.customId === "vivido_gana_1" ||
       interaction.customId === "vivido_gana_2"
     ) {
-      const esDueno = interaction.user.id === interaction.guild.ownerId;
+      const esDueno = puedeGestionarCoinsAdmin(interaction);
       const esInterVivido = interaction.member.roles.cache.has(
         INTER_VIVIDOS_ROLE_ID
       );
@@ -6052,7 +6029,7 @@ client.on("interactionCreate", async (interaction) => {
     }
 
     if (interaction.customId === "vivido_cancelar") {
-      const esDueno = interaction.user.id === interaction.guild.ownerId;
+      const esDueno = puedeGestionarCoinsAdmin(interaction);
       const esInterVivido = interaction.member.roles.cache.has(
         INTER_VIVIDOS_ROLE_ID
       );
