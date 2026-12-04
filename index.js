@@ -18,7 +18,6 @@ const {
   Routes,
 } = require("discord.js");
 
-const discordTranscripts = require("discord-html-transcripts");
 const { createClient } = require("@supabase/supabase-js");
 
 // ===================== PROTECCIÓN GLOBAL CONTRA CRASHES =====================
@@ -635,18 +634,6 @@ async function cerrarSalaVivido(canalDestino, usuario) {
   if (!canalDestino?.guild) return;
   const logChannel = canalDestino.guild.channels.cache.get(LOG_CHANNEL_ID);
 
-  let attachment = null;
-  try {
-    attachment = await discordTranscripts.createTranscript(canalDestino, {
-      limit: 100,
-      saveImages: false,
-      fileName: `vivido-${canalDestino.name}.html`,
-      poweredBy: false,
-    });
-  } catch (e) {
-    console.error("⚠️ Error creando el transcript:", e);
-  }
-
   if (logChannel) {
     const embedLog = new EmbedBuilder()
       .setColor(0x9b59b6)
@@ -655,17 +642,10 @@ async function cerrarSalaVivido(canalDestino, usuario) {
         { name: "Canal", value: `\`${canalDestino.name}\``, inline: true },
         { name: "Cerrado por", value: `<@${usuario.id}>`, inline: true }
       )
-      .setDescription(
-        attachment
-          ? "Adjunto transcript HTML de la sala."
-          : "*No se pudo adjuntar el transcript.*"
-      );
+      .setDescription("*Sala cerrada.*");
 
     await logChannel
-      .send({
-        embeds: [embedLog],
-        files: attachment ? [attachment] : [],
-      })
+      .send({ embeds: [embedLog] })
       .catch((e) => console.error("⚠️ Error enviando el log:", e));
   }
 
@@ -3454,7 +3434,7 @@ client.on("messageCreate", async (message) => {
         );
       }
 
-      await message.channel.send("⏳ **Cerrando sala y guardando transcript...**");
+      await message.channel.send("⏳ **Cerrando sala...**");
 
       setTimeout(() => {
         cerrarSalaVivido(message.channel, message.author).catch(() => {});
@@ -5669,7 +5649,7 @@ client.on("interactionCreate", async (interaction) => {
           partida.monto
         );
         if (devueltoPerdedor > 0) {
-          textoCashbackPerdedor = `\n🎟️ **Seguro Cashback 50%:** <@${perdedorId}> recuperó **+${devueltoPerded.toLocaleString("es-AR")} coins**.`;
+          textoCashbackPerdedor = `\n🎟️ **Seguro Cashback 50%:** <@${perdedorId}> recuperó **+${devueltoPerdedor.toLocaleString("es-AR")} coins**.`;
         }
         await registrarResultadoVividos(ganadorId, true);
         await registrarResultadoVividos(perdedorId, false);
