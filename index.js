@@ -80,9 +80,17 @@ const PREFIX_VIVIDO = "!vv2";
 const CANAL_MINIJUEGOS_ID = "1577455379036766438";
 const CANAL_MERCADITO_ID = "1577636664002740254";
 const CANAL_CASINO_VIVIDOS_ID = "1577237496188637254";
+const CANAL_EXTRA_PERFIL_ROBAR_ID = "1391624633417076777";
+
 const CANALES_CASINO_VIVIDOS_IDS = new Set([
   CANAL_CASINO_VIVIDOS_ID,
   CANAL_MINIJUEGOS_ID,
+]);
+
+const CANALES_PERFIL_Y_ROBAR_IDS = new Set([
+  CANAL_CASINO_VIVIDOS_ID,
+  CANAL_MINIJUEGOS_ID,
+  CANAL_EXTRA_PERFIL_ROBAR_ID,
 ]);
 
 // Opcional en .env: ADMIN_COIN_IDS=id1,id2 (siempre se permite al dueño de la guild)
@@ -161,8 +169,8 @@ const escalerasActivas = new Map();
 const ruletasRusasActivas = new Map();
 const palomasActivas = new Map();
 
-// COOLDOWN GLOBAL DE 3 MINUTOS ENTRE CUALQUIER MINIJUEGO
-const COOLDOWN_MINIJUEGOS_MS = 3 * 60 * 1000;
+// COOLDOWN GLOBAL DE 1 MINUTO ENTRE CUALQUIER MINIJUEGO
+const COOLDOWN_MINIJUEGOS_MS = 1 * 60 * 1000;
 const cooldownMinijuegos = new Map();
 const MINIJUEGOS_CON_COOLDOWN = new Set([
   ".paloma",
@@ -697,10 +705,6 @@ async function cerrarSalaVivido(canalDestino, usuario) {
 }
 
 // ===================== HELPERS LA PALOMA (.PALOMA) =====================
-// Pista de 12 tramos tipo carril/recorrido:
-// - Cada tramo avanzado aumenta el multiplicador progresivamente.
-// - Muestra la tira de casillas (🟩 avanzados, 💥 choque/espanto, ⬜ restantes).
-// - Incluye botón de avanzar carril/tramo y botón "💰 Retirar".
 
 const TOTAL_TRAMOS_PALOMA = 12;
 const MULTIPLICADORES_PALOMA = [
@@ -1427,7 +1431,7 @@ setInterval(() => {
   });
 
   for (const [k, ts] of cooldownMinijuegos.entries()) {
-    if (ahora - ts > COOLDOWN_MINIJUEGOS_MS * 2) cooldownMinijuegos.delete(k);
+    if (ahora - ts > COOLDOWN_MINIJUEGOS_MS * 5) cooldownMinijuegos.delete(k);
   }
   for (const [k, ts] of cooldownRobarLadron.entries()) {
     if (ahora - ts > 24 * 60 * 60 * 1000) cooldownRobarLadron.delete(k);
@@ -1468,15 +1472,23 @@ client.on("messageCreate", async (message) => {
 
     // ===================== RESTRICCIÓN CANALES CASINO Y VIVIDOS =====================
 
-    if (
-      COMANDOS_CASINO_Y_VIVIDOS.has(comando) &&
-      !CANALES_CASINO_VIVIDOS_IDS.has(message.channel.id)
-    ) {
-      return message
-        .reply(
-          `❌ Solo podés usar los comandos de casino y vividos en <#${CANAL_CASINO_VIVIDOS_ID}> o <#${CANAL_MINIJUEGOS_ID}>.`
-        )
-        .then((m) => setTimeout(() => m.delete().catch(() => {}), 6000));
+    if (COMANDOS_CASINO_Y_VIVIDOS.has(comando)) {
+      const esComandoPerfilORobar = comando === ".perfil" || comando === ".robar";
+      const canalesPermitidos = esComandoPerfilORobar
+        ? CANALES_PERFIL_Y_ROBAR_IDS
+        : CANALES_CASINO_VIVIDOS_IDS;
+
+      if (!canalesPermitidos.has(message.channel.id)) {
+        const textoCanales = esComandoPerfilORobar
+          ? `<#${CANAL_CASINO_VIVIDOS_ID}>, <#${CANAL_MINIJUEGOS_ID}> o <#${CANAL_EXTRA_PERFIL_ROBAR_ID}>`
+          : `<#${CANAL_CASINO_VIVIDOS_ID}> o <#${CANAL_MINIJUEGOS_ID}>`;
+
+        return message
+          .reply(
+            `❌ Solo podés usar este comando en ${textoCanales}.`
+          )
+          .then((m) => setTimeout(() => m.delete().catch(() => {}), 6000));
+      }
     }
 
     // ===================== MERCADITO (.MERCADITO) =====================
@@ -4196,7 +4208,6 @@ client.on("interactionCreate", async (interaction) => {
           });
         }
 
-        // Probabilidad de choque/espanto crece suavemente con cada tramo (base ~22%, tope ~52%)
         const probChoque = Math.min(52, 22 + partida.tramoActual * 3);
         const choco = randomInt(0, 100) < probChoque;
         const siguienteTramo = partida.tramoActual + 1;
