@@ -90,6 +90,12 @@ const CANALES_CASINO_VIVIDOS_IDS = new Set([
   CANAL_MINIJUEGOS_ID,
 ]);
 
+const CANALES_DIARIO_IDS = new Set([
+  CANAL_CASINO_VIVIDOS_ID,
+  CANAL_MINIJUEGOS_ID,
+  CANAL_EXTRA_PERFIL_ROBAR_ID,
+]);
+
 const CANALES_PERFIL_Y_ROBAR_IDS = new Set([
   CANAL_CASINO_VIVIDOS_ID,
   CANAL_MINIJUEGOS_ID,
@@ -1649,19 +1655,21 @@ client.on("messageCreate", async (message) => {
 
     if (COMANDOS_CASINO_Y_VIVIDOS.has(comando)) {
       const esComandoRobar = comando === ".robar";
+      const esComandoDiario = comando === ".diario";
       const canalesPermitidos = esComandoRobar
         ? CANALES_PERFIL_Y_ROBAR_IDS
+        : esComandoDiario
+        ? CANALES_DIARIO_IDS
         : CANALES_CASINO_VIVIDOS_IDS;
 
       if (!canalesPermitidos.has(message.channel.id)) {
-        const textoCanales = esComandoRobar
-          ? `<#${CANAL_CASINO_VIVIDOS_ID}>, <#${CANAL_MINIJUEGOS_ID}> o <#${CANAL_EXTRA_PERFIL_ROBAR_ID}>`
-          : `<#${CANAL_CASINO_VIVIDOS_ID}> o <#${CANAL_MINIJUEGOS_ID}>`;
+        const textoCanales =
+          esComandoRobar || esComandoDiario
+            ? `<#${CANAL_CASINO_VIVIDOS_ID}>, <#${CANAL_MINIJUEGOS_ID}> o <#${CANAL_EXTRA_PERFIL_ROBAR_ID}>`
+            : `<#${CANAL_CASINO_VIVIDOS_ID}> o <#${CANAL_MINIJUEGOS_ID}>`;
 
         return message
-          .reply(
-            `❌ Solo podés usar este comando en ${textoCanales}.`
-          )
+          .reply(`❌ Solo podés usar este comando en ${textoCanales}.`)
           .then((m) => setTimeout(() => m.delete().catch(() => {}), 6000));
       }
     }
@@ -2262,14 +2270,14 @@ client.on("messageCreate", async (message) => {
 
     // --- .ROBAR @USUARIO ---
     if (comando === ".robar") {
-      const COOLDOWN_ROBAR_MS = 12 * 60 * 60 * 1000;
-      const ESCUDO_VICTIMA_MS = 12 * 60 * 60 * 1000;
+      const COOLDOWN_ROBAR_MS = 2 * 60 * 60 * 1000;
+      const ESCUDO_VICTIMA_MS = 2 * 60 * 60 * 1000;
       const SALDO_MINIMO = 50;
 
       const objetivoId = extraerIdUsuario(rawArgs[1]);
       if (!objetivoId) {
         return message.reply(
-          "⚠️ Uso correcto: `.robar @usuario` (cooldown de **12 horas**, saldo mínimo **50 coins** en billetera)."
+          "⚠️ Uso correcto: `.robar @usuario` (cooldown de **2 horas**, saldo mínimo **50 coins** en billetera)."
         );
       }
 
@@ -2362,10 +2370,10 @@ client.on("messageCreate", async (message) => {
           .setDescription(
             `🕵️ <@${message.author.id}> le robó **+${montoRobado.toLocaleString("es-AR")} coins** de la billetera a <@${objetivoId}>.\n\n` +
               `💰 **Tu saldo actual:** **${nuevoSaldoLadron.toLocaleString("es-AR")} coins**\n` +
-              `🛡️ <@${objetivoId}> quedó protegido contra robos por **12 horas**.`
+              `🛡️ <@${objetivoId}> quedó protegido contra robos por **2 horas**.`
           )
           .setThumbnail(COINS_IMAGE_URL)
-          .setFooter({ text: "VAGANCIA • Minijuegos de Vividos (1 cada 12h)" });
+          .setFooter({ text: "VAGANCIA • Minijuegos de Vividos (1 cada 2h)" });
 
         return message.reply({
           content: `<@${objetivoId}>`,
@@ -2406,7 +2414,7 @@ client.on("messageCreate", async (message) => {
             `💳 **Saldo de <@${objetivoId}>:** **${nuevoSaldoVictima.toLocaleString("es-AR")} coins**`
         )
         .setThumbnail(COINS_IMAGE_URL)
-        .setFooter({ text: "VAGANCIA • Minijuegos de Vividos (1 cada 12h)" });
+        .setFooter({ text: "VAGANCIA • Minijuegos de Vividos (1 cada 2h)" });
 
       return message.reply({
         content: `<@${objetivoId}>`,
