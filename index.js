@@ -4,6 +4,7 @@ const { randomInt } = require("crypto");
 const {
   Client,
   GatewayIntentBits,
+  Partials,
   Options,
   EmbedBuilder,
   ActionRowBuilder,
@@ -62,7 +63,9 @@ const client = new Client({
     GatewayIntentBits.Guilds,
     GatewayIntentBits.GuildMessages,
     GatewayIntentBits.MessageContent,
+    GatewayIntentBits.DirectMessages,
   ],
+  partials: [Partials.Channel],
   makeCache: Options.cacheWithLimits({
     MessageManager: 25,
     GuildMemberManager: 200,
@@ -120,13 +123,11 @@ const COMANDOS_CASINO_Y_VIVIDOS = new Set([
   ".ruletarusa",
   ".laburo",
   ".diario",
-  ".transferir",
   ".topcoins",
   ".comprar",
   ".depositar",
   ".retirarcoins",
   ".robar",
-  ".perfil",
 ]);
 
 const CREAR_FILA_ROLE_ID = "1486959938038136912";
@@ -1464,22 +1465,196 @@ client.on("messageDeleteBulk", (msgs) => {
 
 client.on("messageCreate", async (message) => {
   try {
-    if (message.author.bot || !message.guild) return;
+    if (message.author.bot) return;
 
-    const esCanalDeVivido = message.channel.parentId === CATEGORIA_VIVIDOS_ID;
     const rawArgs = message.content.trim().split(/\s+/);
     const comando = (rawArgs[0] || "").toLowerCase();
+
+    // ===================== .TRANSFERIR @USUARIO <MONTO> (TODOS LOS CANALES Y MD) =====================
+
+    if (comando === ".transferir") {
+      const receptorId = extraerIdUsuario(rawArgs[1]);
+      const cantidad = parseInt(rawArgs[2], 10);
+
+      if (!receptorId || !cantidad || isNaN(cantidad)) {
+        return message.reply(
+          "⚠️ Uso correcto: `.transferir @usuario <monto>` (mínimo **10 coins**). Ejemplo: `.transferir @jugador 100`"
+        );
+      }
+
+      if (receptorId === message.author.id) {
+        return message.reply("❌ No podés transferirte coins a vos mismo.");
+      }
+
+      if (cantidad < 10) {
+        return message.reply(
+          "⚠️ El monto mínimo para transferir es de **10 coins**."
+        );
+      }
+
+      let usuarioReceptor = null;
+      if (message.guild) {
+        const miembroReceptor = await message.guild.members
+          .fetch(receptorId)
+          .catch(() => null);
+        if (!miembroReceptor) {
+          return message.reply(
+            "❌ No encontré a ese usuario en el servidor. Mencionálo o pegá un ID válido."
+          );
+        }
+        usuarioReceptor = miembroReceptor.user;
+      } else {
+        usuarioReceptor = await client.users.fetch(receptorId).catch(() => null);
+        if (!usuarioReceptor) {
+          return message.reply(
+            "❌ No encontré a ese usuario. Pegá un ID válido o mencionálo."
+          );
+        }
+      }
+
+      if (usuarioReceptor.bot) {
+        return message.reply("❌ No podés transferirle coins a un bot.");
+      }
+
+      const { data, error } = await supabase.rpc("vividos_transferir_coins", {
+        p_emisor_id: message.author.id,
+        p_receptor_id: receptorId,
+        p_cantidad: cantidad,
+      });
+
+      if (error) {
+        console.error("Error en .transferir:", error);
+        return message.reply(
+          "❌ Error al procesar la transferencia en Supabase."
+        );
+      }
+
+      if (!data?.ok) {
+        return message.reply(
+          `❌ ${data?.error || "No se pudo completar la transferencia."}`
+        );
+      }
+
+      const embedTransfer = new EmbedBuilder()
+        .setColor(0x2ecc71)
+        .setTitle("💸 TRANSFERENCIA DE COINS REALIZADA")
+        .setDescription(
+          `👤 **De:** <@${message.author.id}>\n` +
+            `🎯 **Para:** <@${receptorId}>\n` +
+            `🪙 **Monto enviado:** **${cantidad.toLocaleString("es-AR")} coins**\n\n` +
+            `💰 **Tu nuevo saldo:** **${Number(data.saldo_emisor).toLocaleString("es-AR")} coins**`
+        )
+        .setThumbnail(COINS_IMAGE_URL)
+        .setFooter({ text: "VAGANCIA • Sistema de Vividos" });
+
+      return message.reply({
+        content: message.guild ? `<@${receptorId}>` : null,
+        embeds: [embedTransfer],
+      });
+    }
+
+    // ===================== .PERFIL [@USUARIO] (TODOS LOS CANALES Y MD) =====================
+
+    if (comando === ".perfil") {
+      const targetId = extraerIdUsuario(rawArgs[1]) || message.author.id;
+      let targetUser = message.author;
+
+      if (targetId !== message.author.id) {
+        if (message.guild) {
+          const miembroObjetivo = await message.guild.members
+            .fetch(targetId)
+            .catch(() => null);
+          targetUser =
+            miembroObjetivo?.user ||
+            (await client.users.fetch(targetId).catch(() => message.author));
+        } else {
+          targetUser =
+            (await client.users.fetch(targetId).catch(() => null)) ||
+            message.author;
+        }
+      }
+
+      const { data: perfil, error } = await supabase
+        .from("vividos_usuarios")
+        .select(
+          "coins, victorias, derrotas, winrate, tarritos, coins_tarrito, capacidad_extra_tarrito"
+        )
+        .eq("discord_id", targetUser.id)
+        .maybeSingle();
+
+      if (error) {
+        console.error("Error consultando .perfil:", error);
+        return message.reply("❌ Error al cargar el perfil.");
+      }
+
+      const stats = perfil || {
+        coins: 0,
+        victorias: 0,
+        derrotas: 0,
+        winrate: 0,
+        tarritos: 0,
+        coins_tarrito: 0,
+        capacidad_extra_tarrito: 0,
+      };
+
+      const tarritos = Number(stats.tarritos || 0);
+      const coinsTarrito = Number(stats.coins_tarrito || 0);
+      const capacidadTarritos =
+        tarritos * CAPACIDAD_POR_TARRITO +
+        Number(stats.capacidad_extra_tarrito || 0);
+
+      const embedPerfil = new EmbedBuilder()
+        .setColor(0x9b59b6)
+        .setTitle(`🪙 PERFIL DE VIVIDO • ${targetUser.username}`)
+        .setThumbnail(COINS_IMAGE_URL)
+        .addFields(
+          {
+            name: "💰 Billetera",
+            value: `**${Number(stats.coins).toLocaleString("es-AR")}**`,
+            inline: true,
+          },
+          {
+            name: "🫙 Tarritos",
+            value: `**${tarritos}** (${coinsTarrito.toLocaleString("es-AR")}/${capacidadTarritos.toLocaleString("es-AR")})`,
+            inline: true,
+          },
+          {
+            name: "🏆 Victorias",
+            value: `**${stats.victorias}**`,
+            inline: true,
+          },
+          {
+            name: "💀 Derrotas",
+            value: `**${stats.derrotas}**`,
+            inline: true,
+          },
+          {
+            name: "📊 Winrate",
+            value: `**${stats.winrate}%**`,
+            inline: true,
+          }
+        )
+        .setFooter({ text: "VAGANCIA • Estadísticas de Vividos" });
+
+      return message.reply({
+        embeds: [embedPerfil],
+      });
+    }
+
+    if (!message.guild) return;
+
+    const esCanalDeVivido = message.channel.parentId === CATEGORIA_VIVIDOS_ID;
 
     // ===================== RESTRICCIÓN CANALES CASINO Y VIVIDOS =====================
 
     if (COMANDOS_CASINO_Y_VIVIDOS.has(comando)) {
-      const esComandoPerfilORobar = comando === ".perfil" || comando === ".robar";
-      const canalesPermitidos = esComandoPerfilORobar
+      const esComandoRobar = comando === ".robar";
+      const canalesPermitidos = esComandoRobar
         ? CANALES_PERFIL_Y_ROBAR_IDS
         : CANALES_CASINO_VIVIDOS_IDS;
 
       if (!canalesPermitidos.has(message.channel.id)) {
-        const textoCanales = esComandoPerfilORobar
+        const textoCanales = esComandoRobar
           ? `<#${CANAL_CASINO_VIVIDOS_ID}>, <#${CANAL_MINIJUEGOS_ID}> o <#${CANAL_EXTRA_PERFIL_ROBAR_ID}>`
           : `<#${CANAL_CASINO_VIVIDOS_ID}> o <#${CANAL_MINIJUEGOS_ID}>`;
 
@@ -3077,155 +3252,6 @@ client.on("messageCreate", async (message) => {
 
       return message.reply({
         embeds: [embedDiario],
-      });
-    }
-
-    // ===================== .TRANSFERIR @USUARIO <MONTO> =====================
-
-    if (comando === ".transferir") {
-      const receptorId = extraerIdUsuario(rawArgs[1]);
-      const cantidad = parseInt(rawArgs[2], 10);
-
-      if (!receptorId || !cantidad || isNaN(cantidad)) {
-        return message.reply(
-          "⚠️ Uso correcto: `.transferir @usuario <monto>` (mínimo **10 coins**). Ejemplo: `.transferir @jugador 100`"
-        );
-      }
-
-      const miembroReceptor = await message.guild.members
-        .fetch(receptorId)
-        .catch(() => null);
-
-      if (!miembroReceptor) {
-        return message.reply(
-          "❌ No encontré a ese usuario en el servidor. Mencionálo o pegá un ID válido."
-        );
-      }
-
-      if (miembroReceptor.user.bot) {
-        return message.reply("❌ No podés transferirle coins a un bot.");
-      }
-
-      if (receptorId === message.author.id) {
-        return message.reply("❌ No podés transferirte coins a vos mismo.");
-      }
-
-      if (cantidad < 10) {
-        return message.reply(
-          "⚠️ El monto mínimo para transferir es de **10 coins**."
-        );
-      }
-
-      const { data, error } = await supabase.rpc("vividos_transferir_coins", {
-        p_emisor_id: message.author.id,
-        p_receptor_id: receptorId,
-        p_cantidad: cantidad,
-      });
-
-      if (error) {
-        console.error("Error en .transferir:", error);
-        return message.reply(
-          "❌ Error al procesar la transferencia en Supabase."
-        );
-      }
-
-      if (!data?.ok) {
-        return message.reply(
-          `❌ ${data?.error || "No se pudo completar la transferencia."}`
-        );
-      }
-
-      const embedTransfer = new EmbedBuilder()
-        .setColor(0x2ecc71)
-        .setTitle("💸 TRANSFERENCIA DE COINS REALIZADA")
-        .setDescription(
-          `👤 **De:** <@${message.author.id}>\n` +
-            `🎯 **Para:** <@${receptorId}>\n` +
-            `🪙 **Monto enviado:** **${cantidad.toLocaleString("es-AR")} coins**\n\n` +
-            `💰 **Tu nuevo saldo:** **${Number(data.saldo_emisor).toLocaleString("es-AR")} coins**`
-        )
-        .setThumbnail(COINS_IMAGE_URL)
-        .setFooter({ text: "VAGANCIA • Sistema de Vividos" });
-
-      return message.reply({
-        content: `<@${receptorId}>`,
-        embeds: [embedTransfer],
-      });
-    }
-
-    // ===================== .PERFIL [@USUARIO] =====================
-
-    if (comando === ".perfil") {
-      const targetId = extraerIdUsuario(rawArgs[1]) || message.author.id;
-      const miembroObjetivo = await message.guild.members
-        .fetch(targetId)
-        .catch(() => null);
-      const targetUser = miembroObjetivo?.user || message.author;
-
-      const { data: perfil, error } = await supabase
-        .from("vividos_usuarios")
-        .select(
-          "coins, victorias, derrotas, winrate, tarritos, coins_tarrito, capacidad_extra_tarrito"
-        )
-        .eq("discord_id", targetUser.id)
-        .maybeSingle();
-
-      if (error) {
-        console.error("Error consultando .perfil:", error);
-        return message.reply("❌ Error al cargar el perfil.");
-      }
-
-      const stats = perfil || {
-        coins: 0,
-        victorias: 0,
-        derrotas: 0,
-        winrate: 0,
-        tarritos: 0,
-        coins_tarrito: 0,
-        capacidad_extra_tarrito: 0,
-      };
-
-      const tarritos = Number(stats.tarritos || 0);
-      const coinsTarrito = Number(stats.coins_tarrito || 0);
-      const capacidadTarritos =
-        tarritos * CAPACIDAD_POR_TARRITO +
-        Number(stats.capacidad_extra_tarrito || 0);
-
-      const embedPerfil = new EmbedBuilder()
-        .setColor(0x9b59b6)
-        .setTitle(`🪙 PERFIL DE VIVIDO • ${targetUser.username}`)
-        .setThumbnail(COINS_IMAGE_URL)
-        .addFields(
-          {
-            name: "💰 Billetera",
-            value: `**${Number(stats.coins).toLocaleString("es-AR")}**`,
-            inline: true,
-          },
-          {
-            name: "🫙 Tarritos",
-            value: `**${tarritos}** (${coinsTarrito.toLocaleString("es-AR")}/${capacidadTarritos.toLocaleString("es-AR")})`,
-            inline: true,
-          },
-          {
-            name: "🏆 Victorias",
-            value: `**${stats.victorias}**`,
-            inline: true,
-          },
-          {
-            name: "💀 Derrotas",
-            value: `**${stats.derrotas}**`,
-            inline: true,
-          },
-          {
-            name: "📊 Winrate",
-            value: `**${stats.winrate}%**`,
-            inline: true,
-          }
-        )
-        .setFooter({ text: "VAGANCIA • Estadísticas de Vividos" });
-
-      return message.reply({
-        embeds: [embedPerfil],
       });
     }
 
