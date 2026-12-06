@@ -191,12 +191,8 @@ const MINIJUEGOS_CON_COOLDOWN = new Set([
   ".ruletarusa",
 ]);
 
-const cooldownRobarLadron = new Map();
-const escudoRoboVictima = new Map();
-
 // COOLDOWN DE 6 HORAS PARA .LABURO
 const COOLDOWN_LABURO_MS = 6 * 60 * 60 * 1000;
-const cooldownLaburo = new Map();
 
 const LABUROS_VAGANCIA = [
   "Hiciste de intermediario en un 4v4 y cobraste",
@@ -206,12 +202,7 @@ const LABUROS_VAGANCIA = [
   "Armaste un equipo para la fila y te quedaste con",
 ];
 
-// ===================== ESTADO ÍTEMS DEL MERCADITO =====================
-
-const escudoMercadoUsuario = new Map();
-const multiDiarioX3 = new Map();
-const boosterSlotsDados = new Set();
-const cashbackApuesta50 = new Set();
+// ===================== ÍTEMS DEL MERCADITO =====================
 
 const ITEMS_MERCADO = [
   {
@@ -311,17 +302,22 @@ function botonesMercadito() {
   return [fila1, fila2];
 }
 
-async function aplicarCashbackSiTiene(userId, apuesta) {
-  if (!cashbackApuesta50.has(userId)) return 0;
-  cashbackApuesta50.delete(userId);
-  const reintegro = Math.min(Math.floor(apuesta * 0.5), 1500);
-  if (reintegro > 0) {
-    await modificarCoinsVividos(userId, reintegro);
-  }
-  return reintegro;
-}
+// ===================== HELPERS SUPABASE, PERSISTENCIA Y VIVIDOS =====================
 
-// ===================== HELPERS SUPABASE, TARRITOS Y VIVIDOS =====================
+async function conReintentoSupabase(fn, intentos = 3, delayMs = 400) {
+  let ultimoError;
+  for (let i = 0; i < intentos; i++) {
+    try {
+      return await fn();
+    } catch (err) {
+      ultimoError = err;
+      if (i < intentos - 1) {
+        await new Promise((r) => setTimeout(r, delayMs * (i + 1)));
+      }
+    }
+  }
+  throw ultimoError;
+}
 
 function normalizarSaldoRpc(data, fallbackUserId) {
   if (typeof data === "number" && !Number.isNaN(data)) return data;
@@ -343,22 +339,26 @@ function normalizarSaldoRpc(data, fallbackUserId) {
 }
 
 async function obtenerSaldoVividos(userId) {
-  const { data, error } = await supabase
-    .from("vividos_usuarios")
-    .select("coins")
-    .eq("discord_id", userId)
-    .maybeSingle();
+  const { data, error } = await conReintentoSupabase(() =>
+    supabase
+      .from("vividos_usuarios")
+      .select("coins")
+      .eq("discord_id", userId)
+      .maybeSingle()
+  );
 
   if (error) throw error;
   return Number(data?.coins || 0);
 }
 
 async function obtenerDatosTarritoVividos(userId) {
-  const { data, error } = await supabase
-    .from("vividos_usuarios")
-    .select("coins, tarritos, coins_tarrito, capacidad_extra_tarrito")
-    .eq("discord_id", userId)
-    .maybeSingle();
+  const { data, error } = await conReintentoSupabase(() =>
+    supabase
+      .from("vividos_usuarios")
+      .select("coins, tarritos, coins_tarrito, capacidad_extra_tarrito")
+      .eq("discord_id", userId)
+      .maybeSingle()
+  );
 
   if (error) throw error;
 
@@ -378,35 +378,87 @@ async function obtenerDatosTarritoVividos(userId) {
 }
 
 async function modificarCoinsVividos(userId, delta) {
-  const { data, error } = await supabase.rpc("vividos_modificar_coins", {
-    p_user_id: String(userId),
-    p_cantidad: Number(delta),
-  });
+  const { data, error } = await conReintentoSupabase(() =>
+    supabase.rpc("vividos_modificar_coins", {
+      p_user_id: String(userId),
+      p_cantidad: Number(delta),
+    })
+  );
 
   if (error) throw error;
   return await normalizarSaldoRpc(data, userId);
 }
 
 async function registrarResultadoVividos(userId, gano) {
-  const { data: actual } = await supabase
-    .from("vividos_usuarios")
-    .select("victorias, derrotas")
-    .eq("discord_id", userId)
-    .maybeSingle();
+  const { data: actual } = await conReintentoSupabase(() =>
+    supabase
+      .from("vividos_usuarios")
+      .select("victorias, derrotas")
+      .eq("discord_id", userId)
+      .maybeSingle()
+  );
 
   const victorias = Number(actual?.victorias || 0) + (gano ? 1 : 0);
   const derrotas = Number(actual?.derrotas || 0) + (gano ? 0 : 1);
   const total = victorias + derrotas;
   const winrate = total > 0 ? Math.round((victorias / total) * 100) : 0;
 
-  await supabase
-    .from("vividos_usuarios")
-    .update({
-      victorias,
-      derrotas,
-      winrate,
-    })
-    .eq("discord_id", userId);
+  await conReintentoSupabase(() =>
+    supabase
+      .from("vividos_usuarios")
+      .update({
+        victorias,
+        derrotas,
+        winrate,
+      })
+      .eq("discord_id", userId)
+  );
+}
+
+async function obtenerEstadoItemsUsuario(userId) {
+  const { data, error } = await conReintentoSupabase(() =>
+    supabase
+      .from("vividos_usuarios")
+      .select(
+        "ultimo_laburo_ms, ultimo_robo_ms, escudo_robo_hasta_ms, diario_x3_hasta_ms, booster_slots, cashback_50"
+      )
+      .eq("discord_id", userId)
+      .maybeSingle()
+  );
+
+  if (error) throw error;
+
+  return {
+    ultimoLaburoMs: Number(data?.ultimo_laburo_ms || 0),
+    ultimoRoboMs: Number(data?.ultimo_robo_ms || 0),
+    escudoRoboHastaMs: Number(data?.escudo_robo_hasta_ms || 0),
+    diarioX3HastaMs: Number(data?.diario_x3_hasta_ms || 0),
+    boosterSlots: Boolean(data?.booster_slots),
+    cashback50: Boolean(data?.cashback_50),
+  };
+}
+
+async function actualizarEstadoUsuarioDB(userId, campos) {
+  const { error } = await conReintentoSupabase(() =>
+    supabase
+      .from("vividos_usuarios")
+      .update(campos)
+      .eq("discord_id", String(userId))
+  );
+  if (error) throw error;
+}
+
+async function aplicarCashbackSiTiene(userId, apuesta) {
+  const estado = await obtenerEstadoItemsUsuario(userId);
+  if (!estado.cashback50) return 0;
+
+  await actualizarEstadoUsuarioDB(userId, { cashback_50: false });
+
+  const reintegro = Math.min(Math.floor(apuesta * 0.5), 1500);
+  if (reintegro > 0) {
+    await modificarCoinsVividos(userId, reintegro);
+  }
+  return reintegro;
 }
 
 function calcularTotalesVivido(combate) {
@@ -439,6 +491,74 @@ function limpiarConfirmacionesVivido(combate) {
   } else {
     combate.confirmados.clear();
   }
+}
+
+async function guardarSalaVividoDB(canalId, combate) {
+  const payload = {
+    canal_id: String(canalId),
+    mensaje_combate_id: combate.mensajeCombateId || null,
+    equipo_a: combate.equipoA,
+    equipo_b: combate.equipoB,
+    aportes: combate.aportes || {},
+    confirmados: [...(combate.confirmados || [])],
+    estado_vivido: combate.estadoVivido || "APORTES",
+    creado_en_ms: combate.creadoEn || Date.now(),
+  };
+
+  const { error } = await conReintentoSupabase(() =>
+    supabase.from("vividos_salas_activas").upsert(payload)
+  );
+  if (error) {
+    console.error("Error guardando sala vivido en DB:", error);
+  }
+}
+
+async function obtenerCombateVivido(canalId) {
+  const enMemoria = combatesActivos.get(canalId);
+  if (enMemoria) return enMemoria;
+
+  const { data, error } = await conReintentoSupabase(() =>
+    supabase
+      .from("vividos_salas_activas")
+      .select("*")
+      .eq("canal_id", String(canalId))
+      .maybeSingle()
+  );
+
+  if (error || !data) return null;
+
+  const equipoA = Array.isArray(data.equipo_a) ? data.equipo_a : [];
+  const equipoB = Array.isArray(data.equipo_b) ? data.equipo_b : [];
+
+  const reconstruido = {
+    equipoA,
+    equipoB,
+    jugadorA: equipoA[0] || null,
+    jugadorB: equipoB[0] || null,
+    creadoEn: Number(data.creado_en_ms || Date.now()),
+    mensajeCombateId: data.mensaje_combate_id || null,
+    esVivido: true,
+    estadoVivido: data.estado_vivido || "APORTES",
+    aportes:
+      data.aportes && typeof data.aportes === "object" ? data.aportes : {},
+    confirmados: new Set(
+      Array.isArray(data.confirmados) ? data.confirmados : []
+    ),
+    pozoTotal: 0,
+  };
+  reconstruido.pozoTotal = calcularTotalesVivido(reconstruido).pozoTotal;
+
+  combatesActivos.set(canalId, reconstruido);
+  return reconstruido;
+}
+
+async function borrarSalaVividoDB(canalId) {
+  await conReintentoSupabase(() =>
+    supabase
+      .from("vividos_salas_activas")
+      .delete()
+      .eq("canal_id", String(canalId))
+  ).catch((err) => console.error("Error borrando sala vivido en DB:", err));
 }
 
 function formatearTiempoRestante(msRestantes) {
@@ -705,6 +825,7 @@ async function cerrarSalaVivido(canalDestino, usuario) {
   }
 
   combatesActivos.delete(canalDestino.id);
+  await borrarSalaVividoDB(canalDestino.id);
 
   await canalDestino.delete().catch((err) => {
     if (!esErrorDiscordIgnorable(err)) console.error(err);
@@ -1440,21 +1561,6 @@ setInterval(() => {
   for (const [k, ts] of cooldownMinijuegos.entries()) {
     if (ahora - ts > COOLDOWN_MINIJUEGOS_MS * 5) cooldownMinijuegos.delete(k);
   }
-  for (const [k, ts] of cooldownRobarLadron.entries()) {
-    if (ahora - ts > 24 * 60 * 60 * 1000) cooldownRobarLadron.delete(k);
-  }
-  for (const [k, ts] of escudoRoboVictima.entries()) {
-    if (ahora > ts) escudoRoboVictima.delete(k);
-  }
-  for (const [k, ts] of escudoMercadoUsuario.entries()) {
-    if (ahora > ts) escudoMercadoUsuario.delete(k);
-  }
-  for (const [k, ts] of multiDiarioX3.entries()) {
-    if (ahora > ts) multiDiarioX3.delete(k);
-  }
-  for (const [k, ts] of cooldownLaburo.entries()) {
-    if (ahora - ts > COOLDOWN_LABURO_MS * 2) cooldownLaburo.delete(k);
-  }
 }, 60 * 60 * 1000);
 
 // ===================== LIMPIEZA DE FILAS BORRADAS =====================
@@ -1522,11 +1628,13 @@ client.on("messageCreate", async (message) => {
         return message.reply("❌ No podés transferirle coins a un bot.");
       }
 
-      const { data, error } = await supabase.rpc("vividos_transferir_coins", {
-        p_emisor_id: message.author.id,
-        p_receptor_id: receptorId,
-        p_cantidad: cantidad,
-      });
+      const { data, error } = await conReintentoSupabase(() =>
+        supabase.rpc("vividos_transferir_coins", {
+          p_emisor_id: message.author.id,
+          p_receptor_id: receptorId,
+          p_cantidad: cantidad,
+        })
+      );
 
       if (error) {
         console.error("Error en .transferir:", error);
@@ -1580,13 +1688,15 @@ client.on("messageCreate", async (message) => {
         }
       }
 
-      const { data: perfil, error } = await supabase
-        .from("vividos_usuarios")
-        .select(
-          "coins, victorias, derrotas, winrate, tarritos, coins_tarrito, capacidad_extra_tarrito"
-        )
-        .eq("discord_id", targetUser.id)
-        .maybeSingle();
+      const { data: perfil, error } = await conReintentoSupabase(() =>
+        supabase
+          .from("vividos_usuarios")
+          .select(
+            "coins, victorias, derrotas, winrate, tarritos, coins_tarrito, capacidad_extra_tarrito"
+          )
+          .eq("discord_id", targetUser.id)
+          .maybeSingle()
+      );
 
       if (error) {
         console.error("Error consultando .perfil:", error);
@@ -1732,12 +1842,11 @@ client.on("messageCreate", async (message) => {
       const nuevaCapacidad =
         nuevosTarritos * CAPACIDAD_POR_TARRITO + datos.capacidadExtra;
 
-      const { error: errUpdate } = await supabase
-        .from("vividos_usuarios")
-        .update({ tarritos: nuevosTarritos })
-        .eq("discord_id", message.author.id);
-
-      if (errUpdate) {
+      try {
+        await actualizarEstadoUsuarioDB(message.author.id, {
+          tarritos: nuevosTarritos,
+        });
+      } catch (errUpdate) {
         console.error("Error sumando tarrito en Supabase:", errUpdate);
         await modificarCoinsVividos(message.author.id, PRECIO_TARRITO).catch(
           () => {}
@@ -1819,12 +1928,11 @@ client.on("messageCreate", async (message) => {
 
       const nuevoGuardado = datos.coinsTarrito + monto;
 
-      const { error: errUpdate } = await supabase
-        .from("vividos_usuarios")
-        .update({ coins_tarrito: nuevoGuardado })
-        .eq("discord_id", message.author.id);
-
-      if (errUpdate) {
+      try {
+        await actualizarEstadoUsuarioDB(message.author.id, {
+          coins_tarrito: nuevoGuardado,
+        });
+      } catch (errUpdate) {
         console.error(
           "Error actualizando coins_tarrito en .depositar:",
           errUpdate
@@ -1880,12 +1988,11 @@ client.on("messageCreate", async (message) => {
 
       const nuevoGuardado = datos.coinsTarrito - monto;
 
-      const { error: errUpdate } = await supabase
-        .from("vividos_usuarios")
-        .update({ coins_tarrito: nuevoGuardado })
-        .eq("discord_id", message.author.id);
-
-      if (errUpdate) {
+      try {
+        await actualizarEstadoUsuarioDB(message.author.id, {
+          coins_tarrito: nuevoGuardado,
+        });
+      } catch (errUpdate) {
         console.error(
           "Error descontando coins_tarrito en .retirarcoins:",
           errUpdate
@@ -1901,10 +2008,9 @@ client.on("messageCreate", async (message) => {
         );
       } catch (err) {
         console.error("Error acreditando billetera en .retirarcoins:", err);
-        await supabase
-          .from("vividos_usuarios")
-          .update({ coins_tarrito: datos.coinsTarrito })
-          .eq("discord_id", message.author.id);
+        await actualizarEstadoUsuarioDB(message.author.id, {
+          coins_tarrito: datos.coinsTarrito,
+        }).catch(() => {});
         return message.reply(
           "❌ Hubo un error al acreditar las coins en tu billetera."
         );
@@ -2295,22 +2401,30 @@ client.on("messageCreate", async (message) => {
       }
 
       const ahora = Date.now();
-      const ultimoRoboLadron = cooldownRobarLadron.get(message.author.id) || 0;
-      if (ahora - ultimoRoboLadron < COOLDOWN_ROBAR_MS) {
+
+      let estadoLadron;
+      let estadoVictima;
+      try {
+        estadoLadron = await obtenerEstadoItemsUsuario(message.author.id);
+        estadoVictima = await obtenerEstadoItemsUsuario(objetivoId);
+      } catch (err) {
+        console.error("Error consultando estados en .robar:", err);
+        return message.reply("❌ Error al consultar estados en Supabase.");
+      }
+
+      if (ahora - estadoLadron.ultimoRoboMs < COOLDOWN_ROBAR_MS) {
         const restante = formatearTiempoRestante(
-          COOLDOWN_ROBAR_MS - (ahora - ultimoRoboLadron)
+          COOLDOWN_ROBAR_MS - (ahora - estadoLadron.ultimoRoboMs)
         );
         return message.reply(
           `⏳ Ya usaste \`.robar\`. Podés volver a intentarlo en **${restante}**.`
         );
       }
 
-      const escudoHasta = Math.max(
-        escudoRoboVictima.get(objetivoId) || 0,
-        escudoMercadoUsuario.get(objetivoId) || 0
-      );
-      if (ahora < escudoHasta) {
-        const restanteEscudo = formatearTiempoRestante(escudoHasta - ahora);
+      if (ahora < estadoVictima.escudoRoboHastaMs) {
+        const restanteEscudo = formatearTiempoRestante(
+          estadoVictima.escudoRoboHastaMs - ahora
+        );
         return message.reply(
           `🛡️ <@${objetivoId}> tiene escudo anti-robo activo por **${restanteEscudo}**. Elegí a otro objetivo.`
         );
@@ -2338,7 +2452,14 @@ client.on("messageCreate", async (message) => {
         );
       }
 
-      cooldownRobarLadron.set(message.author.id, ahora);
+      try {
+        await actualizarEstadoUsuarioDB(message.author.id, {
+          ultimo_robo_ms: ahora,
+        });
+      } catch (err) {
+        console.error("Error guardando ultimo_robo_ms en .robar:", err);
+        return message.reply("❌ Error al registrar el intento en Supabase.");
+      }
 
       const exito = randomInt(0, 100) < 45;
 
@@ -2355,14 +2476,15 @@ client.on("messageCreate", async (message) => {
             message.author.id,
             montoRobado
           );
+          await actualizarEstadoUsuarioDB(objetivoId, {
+            escudo_robo_hasta_ms: ahora + ESCUDO_VICTIMA_MS,
+          });
         } catch (err) {
           console.error("Error aplicando robo exitoso en .robar:", err);
           return message.reply(
             "❌ Hubo un error al actualizar los saldos en Supabase."
           );
         }
-
-        escudoRoboVictima.set(objetivoId, ahora + ESCUDO_VICTIMA_MS);
 
         const embedExito = new EmbedBuilder()
           .setColor(0x2ecc71)
@@ -2948,10 +3070,20 @@ client.on("messageCreate", async (message) => {
       const gananciaTotal =
         multiplicador > 0 ? Math.round(monto * multiplicador) : 0;
 
-      const teniaBooster = boosterSlotsDados.has(message.author.id);
-      if (teniaBooster) {
-        boosterSlotsDados.delete(message.author.id);
+      let estadoItems;
+      try {
+        estadoItems = await obtenerEstadoItemsUsuario(message.author.id);
+        if (estadoItems.boosterSlots) {
+          await actualizarEstadoUsuarioDB(message.author.id, {
+            booster_slots: false,
+          });
+        }
+      } catch (err) {
+        console.error("Error consultando/limpiando booster_slots:", err);
+        estadoItems = { boosterSlots: false, cashback50: false };
       }
+
+      const teniaBooster = estadoItems.boosterSlots;
 
       let nuevoSaldo = 0;
       let textoExtraItem = "";
@@ -3136,8 +3268,16 @@ client.on("messageCreate", async (message) => {
 
     if (comando === ".laburo") {
       const ahora = Date.now();
-      const ultimoLaburo = cooldownLaburo.get(message.author.id) || 0;
-      const restanteMs = ultimoLaburo + COOLDOWN_LABURO_MS - ahora;
+
+      let estadoItems;
+      try {
+        estadoItems = await obtenerEstadoItemsUsuario(message.author.id);
+      } catch (err) {
+        console.error("Error consultando estado en .laburo:", err);
+        return message.reply("❌ Error al consultar tu estado en Supabase.");
+      }
+
+      const restanteMs = estadoItems.ultimoLaburoMs + COOLDOWN_LABURO_MS - ahora;
 
       if (restanteMs > 0) {
         return message
@@ -3167,14 +3307,15 @@ client.on("messageCreate", async (message) => {
           message.author.id,
           recompensa
         );
+        await actualizarEstadoUsuarioDB(message.author.id, {
+          ultimo_laburo_ms: ahora,
+        });
       } catch (err) {
         console.error("Error acreditando coins en .laburo:", err);
         return message.reply(
           "❌ Error al acreditar tus coins de `.laburo` en Supabase."
         );
       }
-
-      cooldownLaburo.set(message.author.id, ahora);
 
       const embedLaburo = new EmbedBuilder()
         .setColor(tieneTagVg ? 0x2ecc71 : 0x9b59b6)
@@ -3218,14 +3359,23 @@ client.on("messageCreate", async (message) => {
           .then((m) => setTimeout(() => m.delete().catch(() => {}), 7000));
       }
 
-      const tieneMultiX3 =
-        (multiDiarioX3.get(message.author.id) || 0) > Date.now();
+      let estadoItems;
+      try {
+        estadoItems = await obtenerEstadoItemsUsuario(message.author.id);
+      } catch (err) {
+        console.error("Error consultando diario_x3 en .diario:", err);
+        return message.reply("❌ Error al consultar tu estado en Supabase.");
+      }
+
+      const tieneMultiX3 = estadoItems.diarioX3HastaMs > Date.now();
       const recompensaDiaria = tieneMultiX3 ? 90 : 30;
 
-      const { data, error } = await supabase.rpc("vividos_reclamar_diario", {
-        p_user_id: message.author.id,
-        p_recompensa: recompensaDiaria,
-      });
+      const { data, error } = await conReintentoSupabase(() =>
+        supabase.rpc("vividos_reclamar_diario", {
+          p_user_id: message.author.id,
+          p_recompensa: recompensaDiaria,
+        })
+      );
 
       if (error) {
         console.error("Error en .diario:", error);
@@ -3266,12 +3416,14 @@ client.on("messageCreate", async (message) => {
     // ===================== .TOPCOINS =====================
 
     if (comando === ".topcoins") {
-      const { data: filas, error } = await supabase
-        .from("vividos_usuarios")
-        .select("discord_id, coins, victorias, derrotas, winrate")
-        .order("victorias", { ascending: false })
-        .order("winrate", { ascending: false })
-        .order("coins", { ascending: false });
+      const { data: filas, error } = await conReintentoSupabase(() =>
+        supabase
+          .from("vividos_usuarios")
+          .select("discord_id, coins, victorias, derrotas, winrate")
+          .order("victorias", { ascending: false })
+          .order("winrate", { ascending: false })
+          .order("coins", { ascending: false })
+      );
 
       if (error) {
         console.error("Error consultando .topcoins:", error);
@@ -3334,10 +3486,10 @@ client.on("messageCreate", async (message) => {
     if (comando === ".apostar") {
       if (!esCanalDeVivido) return;
 
-      const combate = combatesActivos.get(message.channel.id);
+      const combate = await obtenerCombateVivido(message.channel.id);
       if (!combate || !combate.esVivido) {
         return message.reply(
-          "❌ No se encontraron datos activos de esta sala de vivido (si el bot se reinició recién, abrí una sala nueva)."
+          "❌ No se encontraron datos activos de esta sala de vivido."
         );
       }
 
@@ -3396,6 +3548,8 @@ client.on("messageCreate", async (message) => {
       const { pozo1, pozo2, pozoTotal } = calcularTotalesVivido(combate);
       combate.pozoTotal = pozoTotal;
 
+      await guardarSalaVividoDB(message.channel.id, combate);
+
       const nombreEquipo = esDeEquipoA ? "🔴 Equipo 1" : "🔵 Equipo 2";
 
       await message.reply({
@@ -3431,7 +3585,7 @@ client.on("messageCreate", async (message) => {
     if (comando === ".retirar") {
       if (!esCanalDeVivido) return;
 
-      const combate = combatesActivos.get(message.channel.id);
+      const combate = await obtenerCombateVivido(message.channel.id);
       if (!combate || !combate.esVivido) return;
 
       if (combate.estadoVivido === "EN_CURSO") {
@@ -3459,6 +3613,8 @@ client.on("messageCreate", async (message) => {
 
       const { pozoTotal } = calcularTotalesVivido(combate);
       combate.pozoTotal = pozoTotal;
+
+      await guardarSalaVividoDB(message.channel.id, combate);
 
       await message.reply(
         `↩️ Se te devolvieron **+${aportado.toLocaleString("es-AR")} coins**. Tu saldo actual es **${nuevoSaldo.toLocaleString("es-AR")} coins**.` +
@@ -3913,7 +4069,7 @@ client.on("interactionCreate", async (interaction) => {
       interaction.isUserSelectMenu() &&
       interaction.customId === "seleccionar_companero"
     ) {
-      const combate = combatesActivos.get(interaction.channel.id);
+      const combate = await obtenerCombateVivido(interaction.channel.id);
 
       if (!combate || !combate.esVivido) {
         return interaction.reply({
@@ -3983,6 +4139,7 @@ client.on("interactionCreate", async (interaction) => {
 
       equipo.push(companeroId);
       limpiarConfirmacionesVivido(combate);
+      await guardarSalaVividoDB(interaction.channel.id, combate);
 
       await interaction.channel.permissionOverwrites.edit(companeroId, {
         ViewChannel: true,
@@ -4041,35 +4198,42 @@ client.on("interactionCreate", async (interaction) => {
       const ahora = Date.now();
       const userId = interaction.user.id;
 
-      if (item.id === 1 && (escudoMercadoUsuario.get(userId) || 0) > ahora) {
+      let estadoItems;
+      try {
+        estadoItems = await obtenerEstadoItemsUsuario(userId);
+      } catch (err) {
+        console.error("Error consultando estado en mercadito:", err);
+        return interaction.reply({
+          content: "❌ Error al consultar tu estado en Supabase.",
+          ephemeral: true,
+        });
+      }
+
+      if (item.id === 1 && estadoItems.escudoRoboHastaMs > ahora) {
         return interaction.reply({
           content: "🛡️ Ya tenés un **Escudo Anti-Robo** activo.",
           ephemeral: true,
         });
       }
-      if (item.id === 2 && (multiDiarioX3.get(userId) || 0) > ahora) {
+      if (item.id === 2 && estadoItems.diarioX3HastaMs > ahora) {
         return interaction.reply({
           content: "📈 Ya tenés activo el **Multiplicador x3 en .diario**.",
           ephemeral: true,
         });
       }
-      if (item.id === 3 && boosterSlotsDados.has(userId)) {
+      if (item.id === 3 && estadoItems.boosterSlots) {
         return interaction.reply({
           content: "🎯 Ya tenés un **Booster de Slots / Dados** activo.",
           ephemeral: true,
         });
       }
-      if (item.id === 5 && cashbackApuesta50.has(userId)) {
+      if (item.id === 5 && estadoItems.cashback50) {
         return interaction.reply({
           content: "🎟️ Ya tenés un **Seguro Cashback 50%** activo.",
           ephemeral: true,
         });
       }
-      if (
-        item.id === 6 &&
-        (!cooldownRobarLadron.has(userId) ||
-          cooldownRobarLadron.get(userId) <= ahora)
-      ) {
+      if (item.id === 6 && estadoItems.ultimoRoboMs <= 0) {
         return interaction.reply({
           content: "🧹 No tenés cooldown activo en `.robar` ahora mismo.",
           ephemeral: true,
@@ -4111,12 +4275,9 @@ client.on("interactionCreate", async (interaction) => {
         try {
           const datosTarrito = await obtenerDatosTarritoVividos(userId);
           const nuevaExtra = datosTarrito.capacidadExtra + 500;
-          const { error: errTarrito } = await supabase
-            .from("vividos_usuarios")
-            .update({ capacidad_extra_tarrito: nuevaExtra })
-            .eq("discord_id", userId);
-
-          if (errTarrito) throw errTarrito;
+          await actualizarEstadoUsuarioDB(userId, {
+            capacidad_extra_tarrito: nuevaExtra,
+          });
 
           const nuevaCapTotal =
             datosTarrito.tarritos * CAPACIDAD_POR_TARRITO + nuevaExtra;
@@ -4131,32 +4292,52 @@ client.on("interactionCreate", async (interaction) => {
           });
         }
       } else {
-        switch (item.id) {
-          case 1:
-            escudoMercadoUsuario.set(userId, ahora + 24 * 60 * 60 * 1000);
-            detalleActivacion =
-              "🛡️ Tu escudo bloquea cualquier `.robar` durante las próximas **24 horas**.";
-            break;
-          case 2:
-            multiDiarioX3.set(userId, ahora + 7 * 24 * 60 * 60 * 1000);
-            detalleActivacion =
-              "📈 Durante los próximos **7 días**, cada `.diario` te dará **90 coins** (x3).";
-            break;
-          case 3:
-            boosterSlotsDados.add(userId);
-            detalleActivacion =
-              "🎯 Activo para tu próxima tirada en `.slots`.";
-            break;
-          case 5:
-            cashbackApuesta50.add(userId);
-            detalleActivacion =
-              "🎟️ Si perdés tu próxima apuesta, recuperás el **50%** al instante *(tope 1.500 coins)*.";
-            break;
-          case 6:
-            cooldownRobarLadron.delete(userId);
-            detalleActivacion =
-              "🧹 Tu cooldown de `.robar` fue eliminado. ¡Ya podés volver a robar!";
-            break;
+        try {
+          switch (item.id) {
+            case 1:
+              await actualizarEstadoUsuarioDB(userId, {
+                escudo_robo_hasta_ms: ahora + 24 * 60 * 60 * 1000,
+              });
+              detalleActivacion =
+                "🛡️ Tu escudo bloquea cualquier `.robar` durante las próximas **24 horas**.";
+              break;
+            case 2:
+              await actualizarEstadoUsuarioDB(userId, {
+                diario_x3_hasta_ms: ahora + 7 * 24 * 60 * 60 * 1000,
+              });
+              detalleActivacion =
+                "📈 Durante los próximos **7 días**, cada `.diario` te dará **90 coins** (x3).";
+              break;
+            case 3:
+              await actualizarEstadoUsuarioDB(userId, {
+                booster_slots: true,
+              });
+              detalleActivacion =
+                "🎯 Activo para tu próxima tirada en `.slots`.";
+              break;
+            case 5:
+              await actualizarEstadoUsuarioDB(userId, {
+                cashback_50: true,
+              });
+              detalleActivacion =
+                "🎟️ Si perdés tu próxima apuesta, recuperás el **50%** al instante *(tope 1.500 coins)*.";
+              break;
+            case 6:
+              await actualizarEstadoUsuarioDB(userId, {
+                ultimo_robo_ms: 0,
+              });
+              detalleActivacion =
+                "🧹 Tu cooldown de `.robar` fue eliminado. ¡Ya podés volver a robar!";
+              break;
+          }
+        } catch (err) {
+          console.error("Error activando ítem en Supabase:", err);
+          await modificarCoinsVividos(userId, item.precio).catch(() => {});
+          return interaction.reply({
+            content:
+              "❌ Hubo un error al activar el ítem en Supabase. Se te devolvieron las coins.",
+            ephemeral: true,
+          });
         }
       }
 
@@ -5760,11 +5941,13 @@ client.on("interactionCreate", async (interaction) => {
 
       await interaction.deferUpdate().catch(() => {});
 
-      const { data: actualizados, error } = await supabase
-        .from("vividos_usuarios")
-        .update({ coins: 0, coins_tarrito: 0 })
-        .not("discord_id", "is", null)
-        .select("discord_id");
+      const { data: actualizados, error } = await conReintentoSupabase(() =>
+        supabase
+          .from("vividos_usuarios")
+          .update({ coins: 0, coins_tarrito: 0 })
+          .not("discord_id", "is", null)
+          .select("discord_id")
+      );
 
       if (error) {
         console.error("Error reseteando coins:", error);
@@ -5820,7 +6003,7 @@ client.on("interactionCreate", async (interaction) => {
     // ===================== CONFIRMAR POZO ENTRE JUGADORES =====================
 
     if (interaction.customId === "vivido_confirmar_pozo") {
-      const combate = combatesActivos.get(interaction.channel.id);
+      const combate = await obtenerCombateVivido(interaction.channel.id);
 
       if (!combate || !combate.esVivido) {
         return interaction.reply({
@@ -5884,6 +6067,7 @@ client.on("interactionCreate", async (interaction) => {
       if (todosConfirmaron) {
         combate.estadoVivido = "EN_CURSO";
         combate.pozoTotal = pozoTotal;
+        await guardarSalaVividoDB(interaction.channel.id, combate);
 
         await interaction.update({
           embeds: [crearEmbedCombateVivido(combate)],
@@ -5910,6 +6094,8 @@ client.on("interactionCreate", async (interaction) => {
 
         return;
       }
+
+      await guardarSalaVividoDB(interaction.channel.id, combate);
 
       await interaction.update({
         embeds: [crearEmbedCombateVivido(combate)],
@@ -5946,7 +6132,7 @@ client.on("interactionCreate", async (interaction) => {
         });
       }
 
-      const combate = combatesActivos.get(interaction.channel.id);
+      const combate = await obtenerCombateVivido(interaction.channel.id);
       if (!combate || !combate.esVivido) {
         return interaction.reply({
           content: "❌ No se encontraron datos activos de esta sala de vivido.",
@@ -6049,6 +6235,7 @@ client.on("interactionCreate", async (interaction) => {
       }
 
       combate.estadoVivido = "FINALIZADA";
+      await borrarSalaVividoDB(interaction.channel.id);
 
       const embedResultado = new EmbedBuilder()
         .setColor(0x2ecc71)
@@ -6087,7 +6274,7 @@ client.on("interactionCreate", async (interaction) => {
         });
       }
 
-      const combate = combatesActivos.get(interaction.channel.id);
+      const combate = await obtenerCombateVivido(interaction.channel.id);
       if (!combate || !combate.esVivido) {
         return interaction.reply({
           content: "❌ No se encontraron datos activos de esta sala de vivido.",
@@ -6125,6 +6312,7 @@ client.on("interactionCreate", async (interaction) => {
       }
 
       combate.estadoVivido = "FINALIZADA";
+      await borrarSalaVividoDB(interaction.channel.id);
 
       const embedCancelado = new EmbedBuilder()
         .setColor(0xe74c3c)
@@ -6153,7 +6341,7 @@ client.on("interactionCreate", async (interaction) => {
     // ===================== BOTÓN AGREGAR COMPAÑERO =====================
 
     if (interaction.customId === "agregar_companero") {
-      const combate = combatesActivos.get(interaction.channel.id);
+      const combate = await obtenerCombateVivido(interaction.channel.id);
 
       if (!combate || !combate.esVivido) {
         return interaction.reply({
@@ -6388,6 +6576,7 @@ client.on("interactionCreate", async (interaction) => {
 
       datosCombate.mensajeCombateId = msgCombate.id;
       combatesActivos.set(canalCombate.id, datosCombate);
+      await guardarSalaVividoDB(canalCombate.id, datosCombate);
 
       await canalCombate.send({
         content: `🪙 **¡Sala de Vividos lista!** Cada jugador que participe debe escribir **\`.apostar <monto>\`** (ej: \`.apostar 200\`) y luego apretar **✅ Confirmar Pozo** para cerrar el pozo.`,
