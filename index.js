@@ -102,6 +102,12 @@ const CANALES_PERFIL_Y_ROBAR_IDS = new Set([
   CANAL_EXTRA_PERFIL_ROBAR_ID,
 ]);
 
+const CANALES_MISIONES_VER_IDS = new Set([
+  CANAL_CASINO_VIVIDOS_ID,
+  CANAL_MINIJUEGOS_ID,
+  CANAL_EXTRA_PERFIL_ROBAR_ID,
+]);
+
 // Opcional en .env: ADMIN_COIN_IDS=id1,id2 (siempre se permite al dueño de la guild)
 const EXTRA_COIN_ADMINS = new Set(
   (process.env.ADMIN_COIN_IDS || "")
@@ -129,6 +135,8 @@ const COMANDOS_CASINO_Y_VIVIDOS = new Set([
   ".ruletarusa",
   ".laburo",
   ".diario",
+  ".mision",
+  ".misiones",
   ".topcoins",
   ".comprar",
   ".depositar",
@@ -191,8 +199,10 @@ const MINIJUEGOS_CON_COOLDOWN = new Set([
   ".ruletarusa",
 ]);
 
-// COOLDOWN DE 6 HORAS PARA .LABURO
+// COOLDOWN DE 6 HORAS PARA .LABURO Y 3 HORAS PARA .MISION
 const COOLDOWN_LABURO_MS = 6 * 60 * 60 * 1000;
+const COOLDOWN_MISION_MS = 3 * 60 * 60 * 1000;
+const cooldownMision = new Map();
 
 const LABUROS_VAGANCIA = [
   "Hiciste de intermediario en un 4v4 y cobraste",
@@ -201,6 +211,182 @@ const LABUROS_VAGANCIA = [
   "Moderaste una fila picante sin bardo y te pagaron",
   "Armaste un equipo para la fila y te quedaste con",
 ];
+
+// ===================== SISTEMA DE MISIONES DIARIAS (3 POR DÍA - .MISION / .MISIONES) =====================
+
+const PREMIO_MISION_COINS = 150;
+const CANTIDAD_MISIONES_DIA = 3;
+
+const CATALOGO_MISIONES = [
+  { tipo: "bj_win", titulo: "🃏 Ganá 1 partida de Blackjack", objetivo: 1 },
+  { tipo: "bj_play", titulo: "🂡 Jugá 2 manos de Blackjack", objetivo: 2 },
+  { tipo: "paloma_play", titulo: "🕊️ Jugá 2 partidas de La Paloma", objetivo: 2 },
+  { tipo: "paloma_win", titulo: "🕊️ Cobrá 1 partida de La Paloma", objetivo: 1 },
+  { tipo: "minas_win", titulo: "💣 Ganá 1 partida de Minas", objetivo: 1 },
+  { tipo: "minas_play", titulo: "💣 Jugá 2 partidas de Minas", objetivo: 2 },
+  { tipo: "escaleras_win", titulo: "🪜 Cobrá 1 partida de Escaleras", objetivo: 1 },
+  { tipo: "ruleta_play", titulo: "🎡 Jugá 2 tiros en la Ruleta", objetivo: 2 },
+  { tipo: "slots_play", titulo: "🎰 Tirá 2 veces en Slots", objetivo: 2 },
+  { tipo: "duelo_play", titulo: "🪙 Jugá 1 duelo Cara o Cruz", objetivo: 1 },
+  { tipo: "ppt_play", titulo: "✂️ Jugá 1 partida de PPT", objetivo: 1 },
+  { tipo: "vivido_apostar", titulo: "🪙 Apostá en 1 sala de Vivido", objetivo: 1 },
+];
+
+function obtenerFechaHoyAR() {
+  return new Date().toLocaleDateString("en-CA", {
+    timeZone: "America/Argentina/Buenos_Aires",
+  });
+}
+
+function sortearMisionesDiarias(cantidad = CANTIDAD_MISIONES_DIA) {
+  const pool = [...CATALOGO_MISIONES];
+  const seleccionadas = [];
+  const total = Math.min(cantidad, pool.length);
+
+  for (let i = 0; i < total; i++) {
+    const idx = randomInt(0, pool.length);
+    const [base] = pool.splice(idx, 1);
+    seleccionadas.push({
+      id: i + 1,
+      tipo: base.tipo,
+      progreso: 0,
+      objetivo: base.objetivo,
+      reclamada: false,
+    });
+  }
+
+  return seleccionadas;
+}
+
+function hidratarMisiones(rawList) {
+  if (!Array.isArray(rawList)) return [];
+  return rawList.map((m, i) => {
+    const def =
+      CATALOGO_MISIONES.find((item) => item.tipo === m.tipo) ||
+      CATALOGO_MISIONES[0];
+    return {
+      id: Number(m.id || i + 1),
+      tipo: m.tipo || def.tipo,
+      titulo: def.titulo,
+      progreso: Number(m.progreso || 0),
+      objetivo: Number(m.objetivo || def.objetivo),
+      reclamada: Boolean(m.reclamada),
+    };
+  });
+}
+
+async function obtenerMisionesHoy(userId) {
+  const hoy = obtenerFechaHoyAR();
+
+  const { data, error } = await conReintentoSupabase(() =>
+    supabase
+      .from("vividos_usuarios")
+      .select("mision_fecha, misiones_json")
+      .eq("discord_id", String(userId))
+      .maybeSingle()
+  );
+
+  if (error) throw error;
+
+  if (
+    data &&
+    data.mision_fecha === hoy &&
+    Array.isArray(data.misiones_json) &&
+    data.misiones_json.length > 0
+  ) {
+    return {
+      fecha: hoy,
+      misiones: hidratarMisiones(data.misiones_json),
+    };
+  }
+
+  const nuevasBase = sortearMisionesDiarias(CANTIDAD_MISIONES_DIA);
+
+  await conReintentoSupabase(() =>
+    supabase.from("vividos_usuarios").upsert({
+      discord_id: String(userId),
+      mision_fecha: hoy,
+      misiones_json: nuevasBase,
+    })
+  );
+
+  return {
+    fecha: hoy,
+    misiones: hidratarMisiones(nuevasBase),
+  };
+}
+
+async function notificarMisionCompletada(canal, userId, titulosCompletadas) {
+  if (!canal || !titulosCompletadas.length) return;
+  const listaTitulos = titulosCompletadas.map((t) => `**${t}**`).join(", ");
+  await canal
+    .send({
+      content:
+        `🎉 <@${userId}> completó ${
+          titulosCompletadas.length > 1 ? "misiones diarias" : "una misión diaria"
+        }: ${listaTitulos}! ` +
+        `Escribí **\`.mision\`** para reclamar **+${(
+          titulosCompletadas.length * PREMIO_MISION_COINS
+        ).toLocaleString("es-AR")} coins**.`,
+    })
+    .catch(() => {});
+}
+
+async function avanzarProgresoMision(
+  userId,
+  tipoAccion,
+  incremento = 1,
+  canalNotificacion = null
+) {
+  try {
+    const hoy = obtenerFechaHoyAR();
+    const { data, error } = await supabase
+      .from("vividos_usuarios")
+      .select("mision_fecha, misiones_json")
+      .eq("discord_id", String(userId))
+      .maybeSingle();
+
+    if (error || !data) return;
+    if (data.mision_fecha !== hoy || !Array.isArray(data.misiones_json)) return;
+
+    let huboCambio = false;
+    const completadasAhora = [];
+
+    const actualizada = data.misiones_json.map((m) => {
+      if (m.tipo !== tipoAccion || m.reclamada) return m;
+      const objetivo = Number(m.objetivo || 1);
+      const actual = Number(m.progreso || 0);
+      if (actual >= objetivo) return m;
+      huboCambio = true;
+      const nuevoProgreso = Math.min(objetivo, actual + incremento);
+      if (actual < objetivo && nuevoProgreso >= objetivo) {
+        const def = CATALOGO_MISIONES.find((item) => item.tipo === m.tipo);
+        completadasAhora.push(def?.titulo || m.tipo);
+      }
+      return {
+        ...m,
+        progreso: nuevoProgreso,
+      };
+    });
+
+    if (!huboCambio) return;
+
+    await supabase
+      .from("vividos_usuarios")
+      .update({ misiones_json: actualizada })
+      .eq("discord_id", String(userId));
+
+    if (completadasAhora.length > 0 && canalNotificacion) {
+      await notificarMisionCompletada(
+        canalNotificacion,
+        userId,
+        completadasAhora
+      );
+    }
+  } catch (err) {
+    console.error("Error avanzando progreso de misiones:", err);
+  }
+}
 
 // ===================== ÍTEMS DEL MERCADITO =====================
 
@@ -1477,6 +1663,12 @@ async function resolverTurnoBancaBlackjack(interaction, partida) {
     try {
       nuevoSaldo = await modificarCoinsVividos(partida.userId, premio);
       await registrarResultadoVividos(partida.userId, true);
+      await avanzarProgresoMision(
+        partida.userId,
+        "bj_win",
+        1,
+        interaction.channel
+      );
     } catch (err) {
       console.error("Error acreditando victoria en blackjack:", err);
     }
@@ -1560,6 +1752,10 @@ setInterval(() => {
 
   for (const [k, ts] of cooldownMinijuegos.entries()) {
     if (ahora - ts > COOLDOWN_MINIJUEGOS_MS * 5) cooldownMinijuegos.delete(k);
+  }
+
+  for (const [k, ts] of cooldownMision.entries()) {
+    if (ahora - ts > COOLDOWN_MISION_MS * 2) cooldownMision.delete(k);
   }
 }, 60 * 60 * 1000);
 
@@ -1766,15 +1962,18 @@ client.on("messageCreate", async (message) => {
     if (COMANDOS_CASINO_Y_VIVIDOS.has(comando)) {
       const esComandoRobar = comando === ".robar";
       const esComandoDiario = comando === ".diario";
+      const esComandoMisiones = comando === ".mision" || comando === ".misiones";
       const canalesPermitidos = esComandoRobar
         ? CANALES_PERFIL_Y_ROBAR_IDS
         : esComandoDiario
         ? CANALES_DIARIO_IDS
+        : esComandoMisiones
+        ? CANALES_MISIONES_VER_IDS
         : CANALES_CASINO_VIVIDOS_IDS;
 
       if (!canalesPermitidos.has(message.channel.id)) {
         const textoCanales =
-          esComandoRobar || esComandoDiario
+          esComandoRobar || esComandoDiario || esComandoMisiones
             ? `<#${CANAL_CASINO_VIVIDOS_ID}>, <#${CANAL_MINIJUEGOS_ID}> o <#${CANAL_EXTRA_PERFIL_ROBAR_ID}>`
             : `<#${CANAL_CASINO_VIVIDOS_ID}> o <#${CANAL_MINIJUEGOS_ID}>`;
 
@@ -2085,6 +2284,12 @@ client.on("messageCreate", async (message) => {
       }
 
       registrarCooldownMinijuego(message.author.id);
+      await avanzarProgresoMision(
+        message.author.id,
+        "paloma_play",
+        1,
+        message.channel
+      );
 
       const partida = {
         userId: message.author.id,
@@ -2597,6 +2802,12 @@ client.on("messageCreate", async (message) => {
       }
 
       registrarCooldownMinijuego(message.author.id);
+      await avanzarProgresoMision(
+        message.author.id,
+        "minas_play",
+        1,
+        message.channel
+      );
 
       const posiciones = Array.from(
         { length: TOTAL_CASILLAS_MINAS },
@@ -2720,6 +2931,12 @@ client.on("messageCreate", async (message) => {
       }
 
       registrarCooldownMinijuego(message.author.id);
+      await avanzarProgresoMision(
+        message.author.id,
+        "bj_play",
+        1,
+        message.channel
+      );
 
       const partida = {
         userId: message.author.id,
@@ -2766,6 +2983,12 @@ client.on("messageCreate", async (message) => {
         try {
           nuevoSaldo = await modificarCoinsVividos(partida.userId, premioBj);
           await registrarResultadoVividos(partida.userId, true);
+          await avanzarProgresoMision(
+            partida.userId,
+            "bj_win",
+            1,
+            message.channel
+          );
         } catch (e) {
           console.error("Error pagando blackjack natural:", e);
         }
@@ -2949,6 +3172,12 @@ client.on("messageCreate", async (message) => {
       }
 
       registrarCooldownMinijuego(message.author.id);
+      await avanzarProgresoMision(
+        message.author.id,
+        "ruleta_play",
+        1,
+        message.channel
+      );
 
       const casilla = randomInt(0, 18);
       let colorSalido = "negro";
@@ -3045,6 +3274,12 @@ client.on("messageCreate", async (message) => {
       }
 
       registrarCooldownMinijuego(message.author.id);
+      await avanzarProgresoMision(
+        message.author.id,
+        "slots_play",
+        1,
+        message.channel
+      );
 
       const simbolos = ["🪙", "👑", "💎", "🔥", "💀"];
       const r1 = simbolos[randomInt(0, simbolos.length)];
@@ -3264,7 +3499,130 @@ client.on("messageCreate", async (message) => {
       return;
     }
 
-    // ===================== .LABURO (60 BASE / 120 CON ETIQUETA VG) =====================
+    // ===================== .MISION / .MISIONES (3 MISIONES DIARIAS • +150 COINS C/U • COOLDOWN 3H) =====================
+
+    if (comando === ".mision" || comando === ".misiones") {
+      const ahora = Date.now();
+      const ultimoUsoMision = cooldownMision.get(message.author.id) || 0;
+      const restanteMisionMs = ultimoUsoMision + COOLDOWN_MISION_MS - ahora;
+
+      if (restanteMisionMs > 0) {
+        return message
+          .reply(
+            `⏳ Ya revisaste o cobraste tus misiones. Podés volver a usar \`.mision\` en **${formatearTiempoRestante(restanteMisionMs)}**.`
+          )
+          .then((m) => setTimeout(() => m.delete().catch(() => {}), 7000));
+      }
+
+      const soloVer = message.channel.id === CANAL_EXTRA_PERFIL_ROBAR_ID;
+
+      let estadoMisiones;
+      try {
+        estadoMisiones = await obtenerMisionesHoy(message.author.id);
+      } catch (err) {
+        console.error("Error en .mision:", err);
+        return message.reply("❌ Error al cargar tus misiones diarias.");
+      }
+
+      const misiones = estadoMisiones.misiones;
+      const listasParaCobrar = soloVer
+        ? []
+        : misiones.filter((m) => !m.reclamada && m.progreso >= m.objetivo);
+
+      let cobradasAhora = [];
+      let nuevoSaldo = null;
+
+      if (listasParaCobrar.length > 0) {
+        const idsCobrar = new Set(listasParaCobrar.map((m) => m.id));
+        const recompensaTotal = listasParaCobrar.length * PREMIO_MISION_COINS;
+
+        const misionesGuardadas = misiones.map((m) =>
+          idsCobrar.has(m.id) ? { ...m, reclamada: true } : m
+        );
+
+        try {
+          nuevoSaldo = await modificarCoinsVividos(
+            message.author.id,
+            recompensaTotal
+          );
+          await actualizarEstadoUsuarioDB(message.author.id, {
+            misiones_json: misionesGuardadas.map(
+              ({ id, tipo, progreso, objetivo, reclamada }) => ({
+                id,
+                tipo,
+                progreso,
+                objetivo,
+                reclamada,
+              })
+            ),
+          });
+          cobradasAhora = listasParaCobrar;
+          for (let i = 0; i < misiones.length; i++) {
+            if (idsCobrar.has(misiones[i].id)) {
+              misiones[i].reclamada = true;
+            }
+          }
+        } catch (err) {
+          console.error("Error cobrando misiones en .mision:", err);
+          return message.reply(
+            "❌ Error al acreditar las coins de tus misiones."
+          );
+        }
+      }
+
+      cooldownMision.set(message.author.id, ahora);
+
+      const totalReclamadas = misiones.filter((m) => m.reclamada).length;
+      const lineasMisiones = misiones
+        .map((m, idx) => {
+          if (m.reclamada) {
+            return `**${idx + 1}.** ~~${m.titulo}~~ — ✅ **Reclamada**`;
+          }
+          if (m.progreso >= m.objetivo) {
+            return `**${idx + 1}.** ${m.titulo} — **${m.progreso}/${m.objetivo}** 🎁 *Listo para cobrar*`;
+          }
+          return `**${idx + 1}.** ${m.titulo} — **${m.progreso}/${m.objetivo}**`;
+        })
+        .join("\n");
+
+      let bloqueCobro = "";
+      if (cobradasAhora.length > 0) {
+        const ganado = cobradasAhora.length * PREMIO_MISION_COINS;
+        bloqueCobro =
+          `\n🎉 **¡Cobro acreditado!** Reclamaste **${cobradasAhora.length}** misión(es) por **+${ganado.toLocaleString("es-AR")} coins**` +
+          (nuevoSaldo !== null
+            ? `\n💰 **Saldo actual:** **${nuevoSaldo.toLocaleString("es-AR")} coins**`
+            : "") +
+          "\n";
+      }
+
+      const instruccionPie = soloVer
+        ? `👀 *Modo solo consulta en este canal. Para cobrar premios usá **\`.mision\`** en <#${CANAL_MINIJUEGOS_ID}> o <#${CANAL_CASINO_VIVIDOS_ID}>.*`
+        : `👉 Cuando completes una misión, volvé a escribir **\`.mision\`** en **3h** para cobrar tu premio.`;
+
+      return message.reply({
+        embeds: [
+          new EmbedBuilder()
+            .setColor(totalReclamadas === misiones.length ? 0x2ecc71 : 0x9b59b6)
+            .setTitle("📋 MISIONES DIARIAS DE VAGANCIA")
+            .setDescription(
+              `🎯 **Completadas hoy:** **${totalReclamadas}/${misiones.length}** • **Premio:** **+${PREMIO_MISION_COINS} coins** c/u\n\n` +
+                `${lineasMisiones}\n` +
+                `${bloqueCobro}\n` +
+                `${instruccionPie}\n` +
+                `⏳ **Próximo uso:** en **3h**`
+            )
+            .setThumbnail(COINS_IMAGE_URL)
+            .setFooter({
+              text: soloVer
+                ? "VAGANCIA • Solo consulta de misiones (cada 3h)"
+                : "VAGANCIA • 3 Misiones Diarias (cada 3h)",
+            }),
+        ],
+      });
+    }
+
+    // ===================== .LABURO (60 BASE / 120 TAG VG / +50% BOOSTER) =====================
 
     if (comando === ".laburo") {
       const ahora = Date.now();
@@ -3296,8 +3654,13 @@ client.on("messageCreate", async (message) => {
         message.member,
         message.guild.id
       );
+      const esBooster = Boolean(message.member?.premiumSince);
 
-      const recompensa = tieneTagVg ? 120 : 60;
+      let recompensa = tieneTagVg ? 120 : 60;
+      if (esBooster) {
+        recompensa = Math.round(recompensa * 1.5);
+      }
+
       const frase =
         LABUROS_VAGANCIA[randomInt(0, LABUROS_VAGANCIA.length)];
 
@@ -3318,15 +3681,12 @@ client.on("messageCreate", async (message) => {
       }
 
       const embedLaburo = new EmbedBuilder()
-        .setColor(tieneTagVg ? 0x2ecc71 : 0x9b59b6)
-        .setTitle(
-          tieneTagVg
-            ? "💼 LABURO COMPLETADO (DOBLE POR ETIQUETA VG)"
-            : "💼 LABURO COMPLETADO"
-        )
+        .setColor(tieneTagVg || esBooster ? 0x2ecc71 : 0x9b59b6)
+        .setTitle("💼 LABURO COMPLETADO")
         .setDescription(
           `🛠️ ${frase} **+${recompensa.toLocaleString("es-AR")} coins**, <@${message.author.id}>.\n\n` +
-            `🏷️ **Etiqueta VG:** ${tieneTagVg ? "✅ Activa (120 coins)" : "❌ No detectada (60 coins)"}\n` +
+            `🏷️ **Etiqueta VG:** ${tieneTagVg ? "✅ Activa (x2)" : "❌ No detectada"}\n` +
+            `💎 **Server Booster:** ${esBooster ? "✅ Activo (+50%)" : "❌ No activo"}\n` +
             `💰 **Saldo actual:** **${nuevoSaldo.toLocaleString("es-AR")} coins**\n` +
             `⏳ **Próximo laburo:** en **6h**`
         )
@@ -3338,7 +3698,7 @@ client.on("messageCreate", async (message) => {
       });
     }
 
-    // ===================== .DIARIO (30 BASE / 90 CON MULTIPLICADOR X3) =====================
+    // ===================== .DIARIO (30 BASE / 90 CON X3 7D / +50% BOOSTER) =====================
 
     if (comando === ".diario") {
       const usuarioActualizado = await client.users
@@ -3367,8 +3727,18 @@ client.on("messageCreate", async (message) => {
         return message.reply("❌ Error al consultar tu estado en Supabase.");
       }
 
-      const tieneMultiX3 = estadoItems.diarioX3HastaMs > Date.now();
-      const recompensaDiaria = tieneMultiX3 ? 90 : 30;
+      const ahora = Date.now();
+      const tieneMultiX3 = estadoItems.diarioX3HastaMs > ahora;
+      const esBooster = Boolean(message.member?.premiumSince);
+
+      let recompensaDiaria = tieneMultiX3 ? 90 : 30;
+      if (esBooster) {
+        recompensaDiaria = Math.round(recompensaDiaria * 1.5);
+      }
+
+      const saldoAntes = await obtenerSaldoVividos(message.author.id).catch(
+        () => 0
+      );
 
       const { data, error } = await conReintentoSupabase(() =>
         supabase.rpc("vividos_reclamar_diario", {
@@ -3392,6 +3762,17 @@ client.on("messageCreate", async (message) => {
           .then((m) => setTimeout(() => m.delete().catch(() => {}), 7000));
       }
 
+      let saldoFinal = Number(data.nuevo_saldo || 0);
+      const acreditadoReal = saldoFinal - saldoAntes;
+      if (acreditadoReal > 0 && acreditadoReal < recompensaDiaria) {
+        const diferencia = recompensaDiaria - acreditadoReal;
+        saldoFinal = await modificarCoinsVividos(message.author.id, diferencia);
+      }
+
+      const tiempoX3 = tieneMultiX3
+        ? formatearTiempoRestante(estadoItems.diarioX3HastaMs - ahora)
+        : null;
+
       const embedDiario = new EmbedBuilder()
         .setColor(0x9b59b6)
         .setTitle(
@@ -3401,8 +3782,10 @@ client.on("messageCreate", async (message) => {
         )
         .setDescription(
           `¡Gracias por llevar la etiqueta del servidor, <@${message.author.id}>!\n\n` +
-            `🪙 **Recibiste:** **+${recompensaDiaria} coins**${tieneMultiX3 ? " *(📈 Multiplicador x3 activo)*" : ""}\n` +
-            `💰 **Saldo actual:** **${Number(data.nuevo_saldo).toLocaleString("es-AR")} coins**\n` +
+            `🪙 **Recibiste:** **+${recompensaDiaria} coins**\n` +
+            `📈 **Multiplicador x3 (7d):** ${tieneMultiX3 ? `✅ Activo (quedan **${tiempoX3}**)` : "❌ Inactivo"}\n` +
+            `💎 **Server Booster (+50%):** ${esBooster ? "✅ Activo" : "❌ Inactivo"}\n` +
+            `💰 **Saldo actual:** **${saldoFinal.toLocaleString("es-AR")} coins**\n` +
             `⏰ **Próximo reclamo:** <t:${data.proxima_unix}:R>`
         )
         .setThumbnail(COINS_IMAGE_URL)
@@ -3549,6 +3932,12 @@ client.on("messageCreate", async (message) => {
       combate.pozoTotal = pozoTotal;
 
       await guardarSalaVividoDB(message.channel.id, combate);
+      await avanzarProgresoMision(
+        message.author.id,
+        "vivido_apostar",
+        1,
+        message.channel
+      );
 
       const nombreEquipo = esDeEquipoA ? "🔴 Equipo 1" : "🔵 Equipo 2";
 
@@ -4302,9 +4691,12 @@ client.on("interactionCreate", async (interaction) => {
                 "🛡️ Tu escudo bloquea cualquier `.robar` durante las próximas **24 horas**.";
               break;
             case 2:
-              await actualizarEstadoUsuarioDB(userId, {
-                diario_x3_hasta_ms: ahora + 7 * 24 * 60 * 60 * 1000,
-              });
+              await conReintentoSupabase(() =>
+                supabase.from("vividos_usuarios").upsert({
+                  discord_id: String(userId),
+                  diario_x3_hasta_ms: ahora + 7 * 24 * 60 * 60 * 1000,
+                })
+              );
               detalleActivacion =
                 "📈 Durante los próximos **7 días**, cada `.diario` te dará **90 coins** (x3).";
               break;
@@ -4402,6 +4794,12 @@ client.on("interactionCreate", async (interaction) => {
               premioCobro
             );
             await registrarResultadoVividos(partida.userId, true);
+            await avanzarProgresoMision(
+              partida.userId,
+              "paloma_win",
+              1,
+              interaction.channel
+            );
           } catch (err) {
             console.error("Error acreditando retiro en .paloma:", err);
             return interaction.reply({
@@ -4480,6 +4878,12 @@ client.on("interactionCreate", async (interaction) => {
               premioMax
             );
             await registrarResultadoVividos(partida.userId, true);
+            await avanzarProgresoMision(
+              partida.userId,
+              "paloma_win",
+              1,
+              interaction.channel
+            );
           } catch (err) {
             console.error("Error pagando final en .paloma:", err);
           }
@@ -4609,6 +5013,12 @@ client.on("interactionCreate", async (interaction) => {
               premioCobro
             );
             await registrarResultadoVividos(partida.userId, true);
+            await avanzarProgresoMision(
+              partida.userId,
+              "escaleras_win",
+              1,
+              interaction.channel
+            );
           } catch (err) {
             console.error("Error acreditando cobro en .escaleras:", err);
             return interaction.reply({
@@ -4701,6 +5111,12 @@ client.on("interactionCreate", async (interaction) => {
               premioMax
             );
             await registrarResultadoVividos(partida.userId, true);
+            await avanzarProgresoMision(
+              partida.userId,
+              "escaleras_win",
+              1,
+              interaction.channel
+            );
           } catch (err) {
             console.error("Error pagando cima en .escaleras:", err);
           }
@@ -5124,6 +5540,12 @@ client.on("interactionCreate", async (interaction) => {
               premioCobro
             );
             await registrarResultadoVividos(partida.userId, true);
+            await avanzarProgresoMision(
+              partida.userId,
+              "minas_win",
+              1,
+              interaction.channel
+            );
           } catch (err) {
             console.error("Error acreditando cobro en .minas:", err);
             return interaction.reply({
@@ -5180,7 +5602,7 @@ client.on("interactionCreate", async (interaction) => {
             await registrarResultadoVividos(partida.userId, false);
           } catch (err) {
             console.error(
-              "Error consultando saldo tras explotar en .minas:",
+              "Error consultando saldo al explotar en .minas:",
               err
             );
           }
@@ -5218,6 +5640,12 @@ client.on("interactionCreate", async (interaction) => {
               premioMax
             );
             await registrarResultadoVividos(partida.userId, true);
+            await avanzarProgresoMision(
+              partida.userId,
+              "minas_win",
+              1,
+              interaction.channel
+            );
           } catch (err) {
             console.error("Error pagando tablero completo en .minas:", err);
           }
@@ -5478,6 +5906,18 @@ client.on("interactionCreate", async (interaction) => {
 
       registrarCooldownMinijuego(duelo.retadorId);
       registrarCooldownMinijuego(duelo.rivalId);
+      await avanzarProgresoMision(
+        duelo.retadorId,
+        "duelo_play",
+        1,
+        interaction.channel
+      );
+      await avanzarProgresoMision(
+        duelo.rivalId,
+        "duelo_play",
+        1,
+        interaction.channel
+      );
 
       const ladoGanador = randomInt(0, 2) === 0 ? "Cara" : "Cruz";
       const ganadorId =
@@ -5495,7 +5935,7 @@ client.on("interactionCreate", async (interaction) => {
           duelo.monto
         );
         if (devueltoPerdedor > 0) {
-          textoCashbackPerdedor = `\n🎟️ **Seguro Cashback 50%:** <@${perdedorId}> recuperó **+${devueltoPerded.toLocaleString("es-AR")} coins**.`;
+          textoCashbackPerdedor = `\n🎟️ **Seguro Cashback 50%:** <@${perdedorId}> recuperó **+${devueltoPerdedor.toLocaleString("es-AR")} coins**.`;
         }
         await registrarResultadoVividos(ganadorId, true);
         await registrarResultadoVividos(perdedorId, false);
@@ -5654,6 +6094,18 @@ client.on("interactionCreate", async (interaction) => {
 
         registrarCooldownMinijuego(partida.jugadorA);
         registrarCooldownMinijuego(partida.jugadorB);
+        await avanzarProgresoMision(
+          partida.jugadorA,
+          "ppt_play",
+          1,
+          interaction.channel
+        );
+        await avanzarProgresoMision(
+          partida.jugadorB,
+          "ppt_play",
+          1,
+          interaction.channel
+        );
 
         partida.aceptado = true;
         clearTimeout(partida.timeoutId);
@@ -6425,10 +6877,13 @@ client.on("interactionCreate", async (interaction) => {
         components: [botonesTripleFila()],
       });
 
-      return;
+      return interaction.followUp({
+        content: "🚪 Saliste de la fila.",
+        ephemeral: true,
+      });
     }
 
-    // ===================== UNIRSE A FILA 1 / 2 / 3 DE VIVIDOS =====================
+    // ===================== BOTONES FILA 1, FILA 2 Y FILA 3 =====================
 
     if (
       interaction.customId === "btn_f1" ||
@@ -6446,67 +6901,79 @@ client.on("interactionCreate", async (interaction) => {
       if (estaEnAlgunaFila(interaction.user.id)) {
         return interaction.reply({
           content:
-            "❌ Ya estás anotado en una fila. No podés ocupar más de un lugar a la vez (usá **Salir** si querés cambiarte).",
+            "⚠️ Ya estás anotado en una fila. Salí primero con **Salir** antes de anotarte en otra.",
           ephemeral: true,
         });
       }
 
-      const slot =
+      const slotKey =
         interaction.customId === "btn_f1"
           ? "f1"
           : interaction.customId === "btn_f2"
           ? "f2"
           : "f3";
 
-      if (!Array.isArray(fila[slot])) fila[slot] = [];
+      const numeroFila =
+        slotKey === "f1" ? "Fila 1" : slotKey === "f2" ? "Fila 2" : "Fila 3";
 
-      if (fila[slot].length >= 2) {
+      const jugadoresSlot = fila[slotKey] || [];
+
+      if (jugadoresSlot.length >= 2) {
         return interaction.reply({
-          content: "❌ Esta fila ya tiene 2 jugadores iniciando vivido.",
+          content: `❌ ${numeroFila} ya está completa (2/2).`,
           ephemeral: true,
         });
       }
 
-      fila[slot].push(interaction.user.id);
+      if (jugadoresSlot.includes(interaction.user.id)) {
+        return interaction.reply({
+          content: `⚠️ Ya estás anotado en ${numeroFila}.`,
+          ephemeral: true,
+        });
+      }
 
-      if (fila[slot].length < 2) {
+      jugadoresSlot.push(interaction.user.id);
+      fila[slotKey] = jugadoresSlot;
+
+      if (jugadoresSlot.length < 2) {
         await interaction.update({
           embeds: [crearEmbedFilaVividos(fila)],
           components: [botonesTripleFila()],
         });
-        return;
+
+        return interaction.followUp({
+          content: `✅ Te anotaste en **${numeroFila}** (1/2). Esperando rival...`,
+          ephemeral: true,
+        });
       }
 
-      const jugadorA = fila[slot][0];
-      const jugadorB = fila[slot][1];
-
-      fila[slot] = [];
+      const [jugadorA, jugadorB] = jugadoresSlot;
+      fila[slotKey] = [];
 
       await interaction.update({
         embeds: [crearEmbedFilaVividos(fila)],
         components: [botonesTripleFila()],
       });
 
-      const guild = interaction.guild;
+      await interaction.followUp({
+        content: `⚔️ ¡Rival encontrado en **${numeroFila}**! <@${jugadorA}> vs <@${jugadorB}>. Creando sala privada...`,
+        ephemeral: true,
+      });
 
-      const userA = await guild.members.fetch(jugadorA).catch(() => null);
-      const userB = await guild.members.fetch(jugadorB).catch(() => null);
+      const categoria = interaction.guild.channels.cache.get(
+        CATEGORIA_VIVIDOS_ID
+      );
+      if (!categoria) {
+        return interaction.followUp({
+          content:
+            "❌ No se encontró la categoría de Vividos configurada.",
+          ephemeral: true,
+        });
+      }
 
-      const nombreA = (userA?.user?.username || jugadorA)
-        .toLowerCase()
-        .replace(/[^a-z0-9]/g, "")
-        .slice(0, 10);
-
-      const nombreB = (userB?.user?.username || jugadorB)
-        .toLowerCase()
-        .replace(/[^a-z0-9]/g, "")
-        .slice(0, 10);
-
-      const nombreCanal = `🪙┃${nombreA}-vs-${nombreB}`;
-
-      const overwrites = [
+      const permisos = [
         {
-          id: guild.roles.everyone.id,
+          id: interaction.guild.id,
           deny: [PermissionsBitField.Flags.ViewChannel],
         },
         {
@@ -6525,158 +6992,157 @@ client.on("interactionCreate", async (interaction) => {
             PermissionsBitField.Flags.ReadMessageHistory,
           ],
         },
+        {
+          id: INTER_VIVIDOS_ROLE_ID,
+          allow: [
+            PermissionsBitField.Flags.ViewChannel,
+            PermissionsBitField.Flags.SendMessages,
+            PermissionsBitField.Flags.ReadMessageHistory,
+          ],
+        },
       ];
 
-      const rolesStaff = [
-        INTER_VIVIDOS_ROLE_ID,
-        STAFF_GLOBAL_FILAS_ROLE_ID,
-        NUEVO_STAFF_GLOBAL_ROLE_ID,
-      ];
+      const miembroA = await interaction.guild.members
+        .fetch(jugadorA)
+        .catch(() => null);
+      const miembroB = await interaction.guild.members
+        .fetch(jugadorB)
+        .catch(() => null);
+      const nombreA = miembroA?.user?.username || jugadorA;
+      const nombreB = miembroB?.user?.username || jugadorB;
+      const nombreCanal = `vivido-${nombreA}-${nombreB}`
+        .toLowerCase()
+        .replace(/[^a-z0-9-]/g, "-")
+        .slice(0, 95);
 
-      for (const roleId of rolesStaff) {
-        if (guild.roles.cache.has(roleId)) {
-          overwrites.push({
-            id: roleId,
-            type: OverwriteType.Role,
-            allow: [
-              PermissionsBitField.Flags.ViewChannel,
-              PermissionsBitField.Flags.SendMessages,
-              PermissionsBitField.Flags.ReadMessageHistory,
-            ],
-          });
-        }
-      }
-
-      const canalCombate = await guild.channels.create({
+      const canalSala = await interaction.guild.channels.create({
         name: nombreCanal,
         type: ChannelType.GuildText,
-        parent: CATEGORIA_VIVIDOS_ID,
-        permissionOverwrites: overwrites,
+        parent: categoria,
+        permissionOverwrites: permisos,
       });
 
-      const datosCombate = {
-        equipoA: [jugadorA],
-        equipoB: [jugadorB],
+      const combate = {
         jugadorA,
         jugadorB,
+        equipoA: [jugadorA],
+        equipoB: [jugadorB],
+        pozoTotal: 0,
+        aportes: {},
+        confirmados: new Set(),
+        estadoVivido: "APORTES",
         creadoEn: Date.now(),
         mensajeCombateId: null,
         esVivido: true,
-        estadoVivido: "APORTES",
-        aportes: {},
-        confirmados: new Set(),
-        pozoTotal: 0,
       };
 
-      const msgCombate = await canalCombate.send({
+      const mensajeCombate = await canalSala.send({
         content: `<@${jugadorA}> <@${jugadorB}> <@&${INTER_VIVIDOS_ROLE_ID}>`,
-        embeds: [crearEmbedCombateVivido(datosCombate)],
-        components: componentesVivido(datosCombate),
+        embeds: [crearEmbedCombateVivido(combate)],
+        components: componentesVivido(combate),
       });
 
-      datosCombate.mensajeCombateId = msgCombate.id;
-      combatesActivos.set(canalCombate.id, datosCombate);
-      await guardarSalaVividoDB(canalCombate.id, datosCombate);
-
-      await canalCombate.send({
-        content: `🪙 **¡Sala de Vividos lista!** Cada jugador que participe debe escribir **\`.apostar <monto>\`** (ej: \`.apostar 200\`) y luego apretar **✅ Confirmar Pozo** para cerrar el pozo.`,
-      });
+      combate.mensajeCombateId = mensajeCombate.id;
+      combatesActivos.set(canalSala.id, combate);
+      await guardarSalaVividoDB(canalSala.id, combate);
     }
   } catch (err) {
     console.error("❌ Error en interactionCreate:", err);
   }
 });
 
-// ===================== REGISTRAR SLASH COMMANDS DE VIVIDOS =====================
+// ===================== REGISTRO DE COMANDOS SLASH Y READY =====================
 
-const commands = [
-  new SlashCommandBuilder()
-    .setName("rewards")
-    .setDescription("Crea un sorteo de coins de Vividos (solo dueño)")
-    .addIntegerOption((option) =>
-      option
-        .setName("coins")
-        .setDescription("Cantidad de coins a sortear por ganador")
-        .setRequired(true)
-        .setMinValue(1)
-    )
-    .addIntegerOption((option) =>
-      option
-        .setName("tiempo")
-        .setDescription("Duración del sorteo")
-        .setRequired(true)
-        .setMinValue(1)
-    )
-    .addStringOption((option) =>
-      option
-        .setName("unidad")
-        .setDescription("Unidad de tiempo (minutos u horas)")
-        .setRequired(false)
-        .addChoices(
-          { name: "Minutos", value: "minutos" },
-          { name: "Horas", value: "horas" }
-        )
-    )
-    .addIntegerOption((option) =>
-      option
-        .setName("ganadores")
-        .setDescription("Cantidad de ganadores (por defecto 1)")
-        .setRequired(false)
-        .setMinValue(1)
-        .setMaxValue(20)
-    ),
-  new SlashCommandBuilder()
-    .setName("darcoins")
-    .setDescription("Agrega coins de Vividos a un usuario (solo dueño)")
-    .addUserOption((option) =>
-      option
-        .setName("usuario")
-        .setDescription("Usuario que recibirá las coins")
-        .setRequired(true)
-    )
-    .addIntegerOption((option) =>
-      option
-        .setName("cantidad")
-        .setDescription("Cantidad de coins a agregar")
-        .setRequired(true)
-        .setMinValue(1)
-    ),
-  new SlashCommandBuilder()
-    .setName("quitarcoins")
-    .setDescription("Quita coins de Vividos a un usuario (solo dueño)")
-    .addUserOption((option) =>
-      option
-        .setName("usuario")
-        .setDescription("Usuario al que se le quitarán coins")
-        .setRequired(true)
-    )
-    .addIntegerOption((option) =>
-      option
-        .setName("cantidad")
-        .setDescription("Cantidad de coins a quitar")
-        .setRequired(true)
-        .setMinValue(1)
-    ),
-  new SlashCommandBuilder()
-    .setName("resetcoins")
-    .setDescription("Resetea todas las coins de Vividos a 0 (solo dueño)"),
-].map((cmd) => cmd.toJSON());
-
-// ===================== BOT LISTO =====================
-
-client.once("ready", async () => {
-  console.log(`✅ Bot de Vividos y Casino conectado como ${client.user.tag}`);
+async function registrarComandosSlash() {
+  const comandos = [
+    new SlashCommandBuilder()
+      .setName("darcoins")
+      .setDescription("Agrega coins de vivido a un usuario (solo dueño)")
+      .addUserOption((opt) =>
+        opt
+          .setName("usuario")
+          .setDescription("Usuario a acreditar")
+          .setRequired(true)
+      )
+      .addIntegerOption((opt) =>
+        opt
+          .setName("cantidad")
+          .setDescription("Cantidad de coins a sumar")
+          .setRequired(true)
+      ),
+    new SlashCommandBuilder()
+      .setName("quitarcoins")
+      .setDescription("Quita coins de vivido a un usuario (solo dueño)")
+      .addUserOption((opt) =>
+        opt
+          .setName("usuario")
+          .setDescription("Usuario al que quitarle coins")
+          .setRequired(true)
+      )
+      .addIntegerOption((opt) =>
+        opt
+          .setName("cantidad")
+          .setDescription("Cantidad de coins a quitar")
+          .setRequired(true)
+      ),
+    new SlashCommandBuilder()
+      .setName("resetcoins")
+      .setDescription(
+        "Resetea las coins de todos los usuarios a 0 (solo dueño)"
+      ),
+    new SlashCommandBuilder()
+      .setName("rewards")
+      .setDescription(
+        "Crea un sorteo de coins con botón para participar (solo dueño)"
+      )
+      .addIntegerOption((opt) =>
+        opt
+          .setName("coins")
+          .setDescription("Cantidad de coins de premio por ganador")
+          .setRequired(true)
+      )
+      .addIntegerOption((opt) =>
+        opt
+          .setName("tiempo")
+          .setDescription("Duración del sorteo")
+          .setRequired(true)
+      )
+      .addStringOption((opt) =>
+        opt
+          .setName("unidad")
+          .setDescription("Unidad de tiempo")
+          .setRequired(false)
+          .addChoices(
+            { name: "minutos", value: "minutos" },
+            { name: "horas", value: "horas" }
+          )
+      )
+      .addIntegerOption((opt) =>
+        opt
+          .setName("ganadores")
+          .setDescription("Cantidad de ganadores (por defecto 1)")
+          .setRequired(false)
+      ),
+  ].map((cmd) => cmd.toJSON());
 
   const rest = new REST({ version: "10" }).setToken(process.env.DISCORD_TOKEN);
+  await rest.put(
+    Routes.applicationGuildCommands(client.user.id, GUILD_ID),
+    { body: comandos }
+  );
+}
 
+client.once("ready", async () => {
   try {
-    await rest.put(Routes.applicationGuildCommands(client.user.id, GUILD_ID), {
-      body: commands,
-    });
-    console.log("✅ Slash commands de Vividos registrados en el servidor.");
+    await registrarComandosSlash();
+    console.log("✅ Comandos slash registrados en el servidor.");
   } catch (err) {
-    console.error("❌ Error registrando slash commands:", err);
+    console.error("❌ Error registrando comandos slash:", err);
   }
+  console.log(`🤖 Bot conectado como ${client.user.tag}`);
 });
 
-client.login(process.env.DISCORD_TOKEN);
+client.login(process.env.DISCORD_TOKEN).catch((err) => {
+  console.error("❌ Error crítico al iniciar sesión en Discord:", err);
+  process.exit(1);
+});
