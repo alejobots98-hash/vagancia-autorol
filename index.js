@@ -133,6 +133,7 @@ const COMANDOS_CASINO_Y_VIVIDOS = new Set([
   ".ppt",
   ".escaleras",
   ".ruletarusa",
+  ".coinflip",
   ".laburo",
   ".diario",
   ".mision",
@@ -197,12 +198,13 @@ const MINIJUEGOS_CON_COOLDOWN = new Set([
   ".ppt",
   ".escaleras",
   ".ruletarusa",
+  ".coinflip",
 ]);
 
-// COOLDOWN DE 6 HORAS PARA .LABURO Y 3 HORAS PARA .MISION
+// COOLDOWN DE 6 HORAS PARA .LABURO Y 2 HORAS ENTRE MISIONES COMPLETADAS
 const COOLDOWN_LABURO_MS = 6 * 60 * 60 * 1000;
-const COOLDOWN_MISION_MS = 3 * 60 * 60 * 1000;
-const cooldownMision = new Map();
+const COOLDOWN_MISION_2H_MS = 2 * 60 * 60 * 1000;
+const ultimoCobroMisionMs = new Map();
 
 const LABUROS_VAGANCIA = [
   "Hiciste de intermediario en un 4v4 y cobraste",
@@ -212,10 +214,10 @@ const LABUROS_VAGANCIA = [
   "Armaste un equipo para la fila y te quedaste con",
 ];
 
-// ===================== SISTEMA DE MISIONES DIARIAS (3 POR DÍA - .MISION / .MISIONES) =====================
+// ===================== SISTEMA DE MISIONES DIARIAS (5 POR DÍA • 1 CADA 2H • +150 COINS) =====================
 
 const PREMIO_MISION_COINS = 150;
-const CANTIDAD_MISIONES_DIA = 3;
+const CANTIDAD_MISIONES_DIA = 5;
 
 const CATALOGO_MISIONES = [
   { tipo: "bj_win", titulo: "🃏 Ganá 1 partida de Blackjack", objetivo: 1 },
@@ -229,6 +231,7 @@ const CATALOGO_MISIONES = [
   { tipo: "slots_play", titulo: "🎰 Tirá 2 veces en Slots", objetivo: 2 },
   { tipo: "duelo_play", titulo: "🪙 Jugá 1 duelo Cara o Cruz", objetivo: 1 },
   { tipo: "ppt_play", titulo: "✂️ Jugá 1 partida de PPT", objetivo: 1 },
+  { tipo: "coinflip_play", titulo: "🪙 Jugá 2 tiros de Coinflip", objetivo: 2 },
   { tipo: "vivido_apostar", titulo: "🪙 Apostá en 1 sala de Vivido", objetivo: 1 },
 ];
 
@@ -281,12 +284,19 @@ async function obtenerMisionesHoy(userId) {
   const { data, error } = await conReintentoSupabase(() =>
     supabase
       .from("vividos_usuarios")
-      .select("mision_fecha, misiones_json")
+      .select("mision_fecha, misiones_json, ultimo_cobro_mision_ms")
       .eq("discord_id", String(userId))
       .maybeSingle()
   );
 
   if (error) throw error;
+
+  const dbUltimoCobroMs = Number(data?.ultimo_cobro_mision_ms || 0);
+  const memUltimoCobroMs = Number(ultimoCobroMisionMs.get(String(userId)) || 0);
+  const ultimoCobroMs = Math.max(dbUltimoCobroMs, memUltimoCobroMs);
+  if (ultimoCobroMs > 0) {
+    ultimoCobroMisionMs.set(String(userId), ultimoCobroMs);
+  }
 
   if (
     data &&
@@ -297,6 +307,7 @@ async function obtenerMisionesHoy(userId) {
     return {
       fecha: hoy,
       misiones: hidratarMisiones(data.misiones_json),
+      ultimoCobroMs,
     };
   }
 
@@ -313,21 +324,35 @@ async function obtenerMisionesHoy(userId) {
   return {
     fecha: hoy,
     misiones: hidratarMisiones(nuevasBase),
+    ultimoCobroMs,
   };
 }
 
-async function notificarMisionCompletada(canal, userId, titulosCompletadas) {
-  if (!canal || !titulosCompletadas.length) return;
-  const listaTitulos = titulosCompletadas.map((t) => `**${t}**`).join(", ");
+function obtenerCooldownMision2hRestante(ultimoCobroMs, ahora = Date.now()) {
+  if (!ultimoCobroMs || ultimoCobroMs <= 0) return null;
+  const restanteMs = ultimoCobroMs + COOLDOWN_MISION_2H_MS - ahora;
+  return restanteMs > 0 ? formatearTiempoRestante(restanteMs) : null;
+}
+
+async function notificarRecompensaMision(
+  canal,
+  userId,
+  titulosCobradas,
+  ganadoCoins,
+  nuevoSaldo = null
+) {
+  if (!canal || !titulosCobradas.length) return;
+  const listaTitulos = titulosCobradas.map((t) => `**${t}**`).join(", ");
+  const saldoLine =
+    nuevoSaldo !== null && nuevoSaldo !== undefined
+      ? `\n💰 **Saldo actual:** **${Number(nuevoSaldo).toLocaleString("es-AR")} coins**`
+      : "";
+  const cooldownLine = `\n⏳ **Próxima misión disponible para completar/cobrar:** en **2h**.`;
+
   await canal
     .send({
       content:
-        `🎉 <@${userId}> completó ${
-          titulosCompletadas.length > 1 ? "misiones diarias" : "una misión diaria"
-        }: ${listaTitulos}! ` +
-        `Escribí **\`.mision\`** para reclamar **+${(
-          titulosCompletadas.length * PREMIO_MISION_COINS
-        ).toLocaleString("es-AR")} coins**.`,
+        `🎁 <@${userId}> completó ${listaTitulos} y recibió **+${ganadoCoins.toLocaleString("es-AR")} coins**!${saldoLine}${cooldownLine}`,
     })
     .catch(() => {});
 }
@@ -339,30 +364,48 @@ async function avanzarProgresoMision(
   canalNotificacion = null
 ) {
   try {
+    const ahora = Date.now();
     const hoy = obtenerFechaHoyAR();
     const { data, error } = await supabase
       .from("vividos_usuarios")
-      .select("mision_fecha, misiones_json")
+      .select("mision_fecha, misiones_json, ultimo_cobro_mision_ms")
       .eq("discord_id", String(userId))
       .maybeSingle();
 
     if (error || !data) return;
     if (data.mision_fecha !== hoy || !Array.isArray(data.misiones_json)) return;
 
+    const ultimoCobro = Math.max(
+      Number(data.ultimo_cobro_mision_ms || 0),
+      Number(ultimoCobroMisionMs.get(String(userId)) || 0)
+    );
+    if (ultimoCobro > 0 && ahora - ultimoCobro < COOLDOWN_MISION_2H_MS) {
+      return;
+    }
+
     let huboCambio = false;
-    const completadasAhora = [];
+    let completadaYCobrada = null;
 
     const actualizada = data.misiones_json.map((m) => {
+      if (completadaYCobrada) return m;
       if (m.tipo !== tipoAccion || m.reclamada) return m;
       const objetivo = Number(m.objetivo || 1);
       const actual = Number(m.progreso || 0);
       if (actual >= objetivo) return m;
+
       huboCambio = true;
       const nuevoProgreso = Math.min(objetivo, actual + incremento);
-      if (actual < objetivo && nuevoProgreso >= objetivo) {
+
+      if (nuevoProgreso >= objetivo) {
         const def = CATALOGO_MISIONES.find((item) => item.tipo === m.tipo);
-        completadasAhora.push(def?.titulo || m.tipo);
+        completadaYCobrada = def?.titulo || m.tipo;
+        return {
+          ...m,
+          progreso: objetivo,
+          reclamada: true,
+        };
       }
+
       return {
         ...m,
         progreso: nuevoProgreso,
@@ -371,16 +414,30 @@ async function avanzarProgresoMision(
 
     if (!huboCambio) return;
 
+    const updatePayload = { misiones_json: actualizada };
+    if (completadaYCobrada) {
+      updatePayload.ultimo_cobro_mision_ms = ahora;
+    }
+
     await supabase
       .from("vividos_usuarios")
-      .update({ misiones_json: actualizada })
+      .update(updatePayload)
       .eq("discord_id", String(userId));
 
-    if (completadasAhora.length > 0 && canalNotificacion) {
-      await notificarMisionCompletada(
+    if (completadaYCobrada) {
+      ultimoCobroMisionMs.set(String(userId), ahora);
+      let nuevoSaldo = null;
+      try {
+        nuevoSaldo = await modificarCoinsVividos(userId, PREMIO_MISION_COINS);
+      } catch (errPago) {
+        console.error("Error acreditando recompensa automática de misión:", errPago);
+      }
+      await notificarRecompensaMision(
         canalNotificacion,
         userId,
-        completadasAhora
+        [completadaYCobrada],
+        PREMIO_MISION_COINS,
+        nuevoSaldo
       );
     }
   } catch (err) {
@@ -1754,8 +1811,8 @@ setInterval(() => {
     if (ahora - ts > COOLDOWN_MINIJUEGOS_MS * 5) cooldownMinijuegos.delete(k);
   }
 
-  for (const [k, ts] of cooldownMision.entries()) {
-    if (ahora - ts > COOLDOWN_MISION_MS * 2) cooldownMision.delete(k);
+  for (const [k, ts] of ultimoCobroMisionMs.entries()) {
+    if (ahora - ts > COOLDOWN_MISION_2H_MS * 2) ultimoCobroMisionMs.delete(k);
   }
 }, 60 * 60 * 1000);
 
@@ -2242,6 +2299,104 @@ client.on("messageCreate", async (message) => {
           `⏳ Tenés que esperar **${cooldownRestante}** entre minijuegos para evitar fallos o spam.`
         );
       }
+    }
+
+    // --- .COINFLIP <MONTO> <CARA|CRUZ> ---
+    if (comando === ".coinflip") {
+      const monto = parseInt(rawArgs[1], 10);
+      const ladoRaw = (rawArgs[2] || "").toLowerCase();
+      const ladoElegido =
+        ladoRaw === "cara" || ladoRaw === "c"
+          ? "cara"
+          : ladoRaw === "cruz" || ladoRaw === "x"
+          ? "cruz"
+          : null;
+
+      if (!monto || isNaN(monto) || monto < 10 || monto > 5000 || !ladoElegido) {
+        return message.reply(
+          "⚠️ Uso correcto: `.coinflip <monto> <cara|cruz>` (apuesta entre **10** y **5.000 coins**). Ejemplo: `.coinflip 150 cara`"
+        );
+      }
+
+      let saldoActual = 0;
+      try {
+        saldoActual = await obtenerSaldoVividos(message.author.id);
+      } catch (err) {
+        console.error("Error obteniendo saldo en .coinflip:", err);
+        return message.reply("❌ Error al consultar tu saldo en Supabase.");
+      }
+
+      if (saldoActual < monto) {
+        return message.reply(
+          `❌ No tenés suficientes coins. Tu saldo es **${saldoActual.toLocaleString("es-AR")} coins**.`
+        );
+      }
+
+      try {
+        await modificarCoinsVividos(message.author.id, -monto);
+      } catch (err) {
+        console.error("Error descontando apuesta en .coinflip:", err);
+        return message.reply("❌ Error al descontar tu apuesta en Supabase.");
+      }
+
+      registrarCooldownMinijuego(message.author.id);
+      await avanzarProgresoMision(
+        message.author.id,
+        "coinflip_play",
+        1,
+        message.channel
+      );
+
+      const ladoSalido = randomInt(0, 2) === 0 ? "cara" : "cruz";
+      const gano = ladoSalido === ladoElegido;
+      const premioTotal = gano ? monto * 2 : 0;
+
+      let nuevoSaldo = 0;
+      let textoCashback = "";
+      try {
+        if (gano) {
+          nuevoSaldo = await modificarCoinsVividos(
+            message.author.id,
+            premioTotal
+          );
+          await registrarResultadoVividos(message.author.id, true);
+        } else {
+          const devuelto = await aplicarCashbackSiTiene(
+            message.author.id,
+            monto
+          );
+          if (devuelto > 0) {
+            textoCashback = `\n🎟️ **Seguro Cashback 50%:** recuperaste **+${devuelto.toLocaleString("es-AR")} coins**.`;
+          }
+          nuevoSaldo = await obtenerSaldoVividos(message.author.id);
+          await registrarResultadoVividos(message.author.id, false);
+        }
+      } catch (err) {
+        console.error("Error resolviendo saldo en .coinflip:", err);
+        return message.reply(
+          "❌ Hubo un error al actualizar tu saldo final en Supabase."
+        );
+      }
+
+      const embedCoinflip = new EmbedBuilder()
+        .setColor(gano ? 0x2ecc71 : 0xe74c3c)
+        .setTitle("🪙 COINFLIP — CARA O CRUZ")
+        .setDescription(
+          `👤 **Jugador:** <@${message.author.id}>\n` +
+            `🎯 **Elegiste:** **${ladoElegido.toUpperCase()}** (**${monto.toLocaleString("es-AR")} coins**)\n` +
+            `🪙 **Cayó:** **${ladoSalido.toUpperCase()}**\n\n` +
+            (gano
+              ? `🎉 **¡GANASTE!** Cobraste **+${premioTotal.toLocaleString("es-AR")} coins** (x2).`
+              : `💸 **Perdiste** **${monto.toLocaleString("es-AR")} coins**.`) +
+            textoCashback +
+            `\n💰 **Saldo actual:** **${nuevoSaldo.toLocaleString("es-AR")} coins**`
+        )
+        .setThumbnail(COINS_IMAGE_URL)
+        .setFooter({ text: "VAGANCIA • Minijuegos de Vividos" });
+
+      return message.reply({
+        embeds: [embedCoinflip],
+      });
     }
 
     // --- .PALOMA <MONTO> ---
@@ -3499,21 +3654,10 @@ client.on("messageCreate", async (message) => {
       return;
     }
 
-    // ===================== .MISION / .MISIONES (3 MISIONES DIARIAS • +150 COINS C/U • COOLDOWN 3H) =====================
+    // ===================== .MISION / .MISIONES (5 MISIONES DIARIAS • 1 CADA 2H • +150 COINS) =====================
 
     if (comando === ".mision" || comando === ".misiones") {
       const ahora = Date.now();
-      const ultimoUsoMision = cooldownMision.get(message.author.id) || 0;
-      const restanteMisionMs = ultimoUsoMision + COOLDOWN_MISION_MS - ahora;
-
-      if (restanteMisionMs > 0) {
-        return message
-          .reply(
-            `⏳ Ya revisaste o cobraste tus misiones. Podés volver a usar \`.mision\` en **${formatearTiempoRestante(restanteMisionMs)}**.`
-          )
-          .then((m) => setTimeout(() => m.delete().catch(() => {}), 7000));
-      }
-
       const soloVer = message.channel.id === CANAL_EXTRA_PERFIL_ROBAR_ID;
 
       let estadoMisiones;
@@ -3525,101 +3669,120 @@ client.on("messageCreate", async (message) => {
       }
 
       const misiones = estadoMisiones.misiones;
-      const listasParaCobrar = soloVer
-        ? []
-        : misiones.filter((m) => !m.reclamada && m.progreso >= m.objetivo);
+      const cooldownRestante2h = obtenerCooldownMision2hRestante(
+        estadoMisiones.ultimoCobroMs,
+        ahora
+      );
 
-      let cobradasAhora = [];
+      let cobradaAhora = null;
       let nuevoSaldo = null;
 
-      if (listasParaCobrar.length > 0) {
-        const idsCobrar = new Set(listasParaCobrar.map((m) => m.id));
-        const recompensaTotal = listasParaCobrar.length * PREMIO_MISION_COINS;
-
-        const misionesGuardadas = misiones.map((m) =>
-          idsCobrar.has(m.id) ? { ...m, reclamada: true } : m
+      if (!soloVer && !cooldownRestante2h) {
+        const idxLista = misiones.findIndex(
+          (m) => !m.reclamada && m.progreso >= m.objetivo
         );
 
-        try {
-          nuevoSaldo = await modificarCoinsVividos(
-            message.author.id,
-            recompensaTotal
+        if (idxLista !== -1) {
+          const objetivoMision = misiones[idxLista];
+          const misionesGuardadas = misiones.map((m, i) =>
+            i === idxLista ? { ...m, reclamada: true } : m
           );
-          await actualizarEstadoUsuarioDB(message.author.id, {
-            misiones_json: misionesGuardadas.map(
-              ({ id, tipo, progreso, objetivo, reclamada }) => ({
-                id,
-                tipo,
-                progreso,
-                objetivo,
-                reclamada,
-              })
-            ),
-          });
-          cobradasAhora = listasParaCobrar;
-          for (let i = 0; i < misiones.length; i++) {
-            if (idsCobrar.has(misiones[i].id)) {
-              misiones[i].reclamada = true;
-            }
+
+          try {
+            nuevoSaldo = await modificarCoinsVividos(
+              message.author.id,
+              PREMIO_MISION_COINS
+            );
+            await actualizarEstadoUsuarioDB(message.author.id, {
+              misiones_json: misionesGuardadas.map(
+                ({ id, tipo, progreso, objetivo, reclamada }) => ({
+                  id,
+                  tipo,
+                  progreso,
+                  objetivo,
+                  reclamada,
+                })
+              ),
+              ultimo_cobro_mision_ms: ahora,
+            });
+            ultimoCobroMisionMs.set(message.author.id, ahora);
+            misiones[idxLista].reclamada = true;
+            cobradaAhora = objetivoMision;
+          } catch (err) {
+            console.error("Error cobrando misión en .mision:", err);
+            return message.reply(
+              "❌ Error al acreditar las coins de tu misión."
+            );
           }
-        } catch (err) {
-          console.error("Error cobrando misiones en .mision:", err);
-          return message.reply(
-            "❌ Error al acreditar las coins de tus misiones."
-          );
         }
       }
 
-      cooldownMision.set(message.author.id, ahora);
+      const cooldownActualizado = obtenerCooldownMision2hRestante(
+        cobradaAhora ? ahora : estadoMisiones.ultimoCobroMs,
+        ahora
+      );
 
       const totalReclamadas = misiones.filter((m) => m.reclamada).length;
       const lineasMisiones = misiones
         .map((m, idx) => {
           if (m.reclamada) {
-            return `**${idx + 1}.** ~~${m.titulo}~~ — ✅ **Reclamada**`;
+            return `**${idx + 1}.** ~~${m.titulo}~~ — ✅ **Realizada**`;
           }
           if (m.progreso >= m.objetivo) {
-            return `**${idx + 1}.** ${m.titulo} — **${m.progreso}/${m.objetivo}** 🎁 *Listo para cobrar*`;
+            return `**${idx + 1}.** ${m.titulo} — **${m.progreso}/${m.objetivo}** 🎁 *Lista*`;
           }
           return `**${idx + 1}.** ${m.titulo} — **${m.progreso}/${m.objetivo}**`;
         })
         .join("\n");
 
       let bloqueCobro = "";
-      if (cobradasAhora.length > 0) {
-        const ganado = cobradasAhora.length * PREMIO_MISION_COINS;
+      if (cobradaAhora) {
         bloqueCobro =
-          `\n🎉 **¡Cobro acreditado!** Reclamaste **${cobradasAhora.length}** misión(es) por **+${ganado.toLocaleString("es-AR")} coins**` +
+          `\n🎉 **¡Misión completada!** Cobraste **${cobradaAhora.titulo}** por **+${PREMIO_MISION_COINS.toLocaleString("es-AR")} coins**` +
           (nuevoSaldo !== null
             ? `\n💰 **Saldo actual:** **${nuevoSaldo.toLocaleString("es-AR")} coins**`
             : "") +
           "\n";
       }
 
-      const instruccionPie = soloVer
-        ? `👀 *Modo solo consulta en este canal. Para cobrar premios usá **\`.mision\`** en <#${CANAL_MINIJUEGOS_ID}> o <#${CANAL_CASINO_VIVIDOS_ID}>.*`
-        : `👉 Cuando completes una misión, volvé a escribir **\`.mision\`** en **3h** para cobrar tu premio.`;
+      const estadoEsperaTexto = cooldownActualizado
+        ? `⏳ **Espera de 2h activa:** podés completar/cobrar la próxima misión en **${cooldownActualizado}**.`
+        : `🟢 **Listo para avanzar:** podés completar tu próxima misión ahora mismo.`;
 
-      return message.reply({
+      const instruccionPie = soloVer
+        ? `👀 *Modo solo consulta en este canal. Las recompensas se acreditan y notifican en <#${CANAL_MINIJUEGOS_ID}> o <#${CANAL_CASINO_VIVIDOS_ID}>.*`
+        : `📌 *Máximo **1 misión** cada **2 horas** (hasta **${misiones.length}** por día, **+${PREMIO_MISION_COINS} coins** c/u).*`;
+
+      const respuestaMision = await message.reply({
         embeds: [
           new EmbedBuilder()
             .setColor(totalReclamadas === misiones.length ? 0x2ecc71 : 0x9b59b6)
             .setTitle("📋 MISIONES DIARIAS DE VAGANCIA")
             .setDescription(
-              `🎯 **Completadas hoy:** **${totalReclamadas}/${misiones.length}** • **Premio:** **+${PREMIO_MISION_COINS} coins** c/u\n\n` +
+              `🎯 **Realizadas hoy:** **${totalReclamadas}/${misiones.length}** • **Premio:** **+${PREMIO_MISION_COINS} coins** c/u\n\n` +
                 `${lineasMisiones}\n` +
                 `${bloqueCobro}\n` +
-                `${instruccionPie}\n` +
-                `⏳ **Próximo uso:** en **3h**`
+                `${estadoEsperaTexto}\n` +
+                `${instruccionPie}`
             )
             .setThumbnail(COINS_IMAGE_URL)
             .setFooter({
-              text: soloVer
-                ? "VAGANCIA • Solo consulta de misiones (cada 3h)"
-                : "VAGANCIA • 3 Misiones Diarias (cada 3h)",
+              text: "VAGANCIA • 5 Misiones Diarias (1 cada 2h)",
             }),
         ],
       });
+
+      if (cobradaAhora) {
+        await notificarRecompensaMision(
+          message.channel,
+          message.author.id,
+          [cobradaAhora.titulo],
+          PREMIO_MISION_COINS,
+          nuevoSaldo
+        );
+      }
+
+      return respuestaMision;
     }
 
     // ===================== .LABURO (60 BASE / 120 TAG VG / +50% BOOSTER) =====================
@@ -5935,7 +6098,7 @@ client.on("interactionCreate", async (interaction) => {
           duelo.monto
         );
         if (devueltoPerdedor > 0) {
-          textoCashbackPerdedor = `\n🎟️ **Seguro Cashback 50%:** <@${perdedorId}> recuperó **+${devueltoPerdedor.toLocaleString("es-AR")} coins**.`;
+          textoCashbackPerdedor = `\n🎟️ **Seguro Cashback 50%:** <@${perdedorId}> recuperó **+${devueltoPerded.toLocaleString("es-AR")} coins**.`;
         }
         await registrarResultadoVividos(ganadorId, true);
         await registrarResultadoVividos(perdedorId, false);
@@ -6693,21 +6856,22 @@ client.on("interactionCreate", async (interaction) => {
         .setColor(0x2ecc71)
         .setTitle(`🏆 ¡GANÓ EL EQUIPO ${equipoGanadorNum}!`)
         .setDescription(
-          `El intermediario <@${interaction.user.id}> cerró el vivido.\n\n` +
-            `🏦 **Pozo total en juego:** **${pozoTotal.toLocaleString("es-AR")} coins** *(Equipo 1: ${pozo1.toLocaleString("es-AR")} | Equipo 2: ${pozo2.toLocaleString("es-AR")})*\n\n` +
-            `💰 **Reparto proporcional:**\n${lineasCobro.join("\n")}\n\n` +
-            `⏳ *Esta sala se cerrará automáticamente en 5 segundos...*`
+          `🏦 **Pozo Total Repartido:** **${pozoTotal.toLocaleString("es-AR")} coins**\n` +
+            `📈 **Ganancia del Equipo Rival:** **+${pozoPerdedor.toLocaleString("es-AR")} coins**\n\n` +
+            `💸 **Reparto del Equipo Ganador:**\n${lineasCobro.join("\n")}\n\n` +
+            `⏳ *Esta sala se cerrará automáticamente en **10 segundos**...*`
         )
         .setThumbnail(COINS_IMAGE_URL)
         .setFooter({ text: "VAGANCIA • Sistema de Vividos" });
 
       await interaction.editReply({
+        content: idsGanadores.map((id) => `<@${id}>`).join(" "),
         embeds: [embedResultado],
       });
 
       setTimeout(() => {
         cerrarSalaVivido(interaction.channel, interaction.user).catch(() => {});
-      }, 5000);
+      }, 10000);
 
       return;
     }
@@ -6721,7 +6885,7 @@ client.on("interactionCreate", async (interaction) => {
       if (!esDueno && !esInterVivido) {
         return interaction.reply({
           content:
-            "⛔ Solo el dueño del servidor o los intermediarios de Vividos pueden cancelar y reembolsar un vivido.",
+            "⛔ Solo el dueño del servidor o los intermediarios de Vividos pueden cancelar y reembolsar el vivido.",
           ephemeral: true,
         });
       }
@@ -6734,47 +6898,40 @@ client.on("interactionCreate", async (interaction) => {
         });
       }
 
-      if (combate.estadoVivido === "FINALIZADA") {
-        return interaction.reply({
-          content: "⚠️ Esta sala ya fue cerrada/reembolsada.",
-          ephemeral: true,
-        });
-      }
-
       await interaction.deferReply().catch(() => {});
 
       const aportes = combate.aportes || {};
-      const lineasReembolso = [];
+      const reembolsosTexto = [];
 
-      for (const [userId, montoRaw] of Object.entries(aportes)) {
+      for (const [jugadorId, montoRaw] of Object.entries(aportes)) {
         const monto = Number(montoRaw || 0);
         if (monto > 0) {
           try {
-            const nuevoSaldo = await modificarCoinsVividos(userId, monto);
-            lineasReembolso.push(
-              `• <@${userId}>: **+${monto.toLocaleString("es-AR")} coins** devueltas *(Saldo: **${nuevoSaldo.toLocaleString("es-AR")}**)*`
+            const nuevoSaldo = await modificarCoinsVividos(jugadorId, monto);
+            reembolsosTexto.push(
+              `• <@${jugadorId}>: **+${monto.toLocaleString("es-AR")} coins** reembolsadas *(Saldo: **${nuevoSaldo.toLocaleString("es-AR")}**)*`
             );
           } catch (err) {
-            console.error(`Error reembolsando a ${userId}:`, err);
-            lineasReembolso.push(
-              `• <@${userId}>: ⚠️ error al reembolsar **${monto.toLocaleString("es-AR")} coins**`
+            console.error(`Error reembolsando a ${jugadorId}:`, err);
+            reembolsosTexto.push(
+              `• <@${jugadorId}>: ⚠️ error al reembolsar **${monto.toLocaleString("es-AR")} coins**`
             );
           }
         }
       }
 
-      combate.estadoVivido = "FINALIZADA";
+      combate.estadoVivido = "CANCELADA";
       await borrarSalaVividoDB(interaction.channel.id);
 
       const embedCancelado = new EmbedBuilder()
         .setColor(0xe74c3c)
         .setTitle("❌ VIVIDO CANCELADO Y REEMBOLSADO")
         .setDescription(
-          `Cancelado por <@${interaction.user.id}>.\n\n` +
-            (lineasReembolso.length > 0
-              ? `💸 **Coins devueltas:**\n${lineasReembolso.join("\n")}\n\n`
-              : "*No había coins apostadas para devolver.*\n\n") +
-            `⏳ *Cerrando sala en 5 segundos...*`
+          `El intermediario <@${interaction.user.id}> canceló la partida.\n\n` +
+            (reembolsosTexto.length > 0
+              ? `↩️ **Coins devueltas:**\n${reembolsosTexto.join("\n")}\n\n`
+              : "*No había coins apostadas para reembolsar.*\n\n") +
+            `⏳ *Esta sala se cerrará automáticamente en **10 segundos**...*`
         )
         .setThumbnail(COINS_IMAGE_URL)
         .setFooter({ text: "VAGANCIA • Sistema de Vividos" });
@@ -6785,12 +6942,12 @@ client.on("interactionCreate", async (interaction) => {
 
       setTimeout(() => {
         cerrarSalaVivido(interaction.channel, interaction.user).catch(() => {});
-      }, 5000);
+      }, 10000);
 
       return;
     }
 
-    // ===================== BOTÓN AGREGAR COMPAÑERO =====================
+    // ===================== BOTÓN AGREGAR COMPAÑERO EN VIVIDO =====================
 
     if (interaction.customId === "agregar_companero") {
       const combate = await obtenerCombateVivido(interaction.channel.id);
@@ -6805,7 +6962,7 @@ client.on("interactionCreate", async (interaction) => {
       if (combate.estadoVivido === "EN_CURSO") {
         return interaction.reply({
           content:
-            "🔒 El pozo ya fue cerrado y el combate está en curso. No se pueden agregar más compañeros.",
+            "🔒 El pozo ya fue cerrado y el combate está en curso. No se pueden agregar compañeros.",
           ephemeral: true,
         });
       }
@@ -6820,160 +6977,115 @@ client.on("interactionCreate", async (interaction) => {
       } else {
         return interaction.reply({
           content:
-            "❌ Solo los dos jugadores principales pueden agregar compañeros.",
+            "❌ Solo los dos jugadores originales pueden agregar compañeros.",
           ephemeral: true,
         });
       }
 
       if (equipo.length >= 4) {
         return interaction.reply({
-          content: "❌ Ya alcanzaste el límite máximo de 3 compañeros.",
+          content: "❌ Ya tienes el máximo de 3 compañeros.",
           ephemeral: true,
         });
       }
 
-      await interaction.reply({
+      return interaction.reply({
         content:
-          "👥 Selecciona al compañero que quieres agregar a tu equipo:",
+          "Selecciona a tu compañero del menú desplegable *(máximo 3)*:",
         components: [selectorCompanero()],
         ephemeral: true,
       });
-
-      return;
     }
 
-    // ===================== SALIR DE FILA VIVIDOS =====================
-
-    if (interaction.customId === "salir_fila") {
-      const fila = estadosFilas.get(interaction.message.id);
-      if (!fila) {
-        return interaction.reply({
-          content: "❌ Esta fila ya no está activa.",
-          ephemeral: true,
-        });
-      }
-
-      let removido = false;
-
-      for (const slot of ["f1", "f2", "f3"]) {
-        if (
-          Array.isArray(fila[slot]) &&
-          fila[slot].includes(interaction.user.id)
-        ) {
-          fila[slot] = fila[slot].filter((id) => id !== interaction.user.id);
-          removido = true;
-        }
-      }
-
-      if (!removido) {
-        return interaction.reply({
-          content: "❌ No estás en esta fila.",
-          ephemeral: true,
-        });
-      }
-
-      await interaction.update({
-        embeds: [crearEmbedFilaVividos(fila)],
-        components: [botonesTripleFila()],
-      });
-
-      return interaction.followUp({
-        content: "🚪 Saliste de la fila.",
-        ephemeral: true,
-      });
-    }
-
-    // ===================== BOTONES FILA 1, FILA 2 Y FILA 3 =====================
+    // ===================== BOTONES DE FILA VIVIDOS (!vv2) =====================
 
     if (
       interaction.customId === "btn_f1" ||
       interaction.customId === "btn_f2" ||
-      interaction.customId === "btn_f3"
+      interaction.customId === "btn_f3" ||
+      interaction.customId === "salir_fila"
     ) {
-      const fila = estadosFilas.get(interaction.message.id);
-      if (!fila) {
-        return interaction.reply({
-          content: "❌ Esta fila ya no está activa.",
-          ephemeral: true,
-        });
+      await interaction.deferUpdate().catch(() => {});
+
+      const msgId = interaction.message.id;
+      const fila = estadosFilas.get(msgId);
+      if (!fila) return;
+
+      const userId = interaction.user.id;
+
+      if (interaction.customId === "salir_fila") {
+        fila.f1 = fila.f1.filter((id) => id !== userId);
+        fila.f2 = fila.f2.filter((id) => id !== userId);
+        fila.f3 = fila.f3.filter((id) => id !== userId);
+
+        await interaction.message
+          .edit({
+            embeds: [crearEmbedFilaVividos(fila)],
+            components: [botonesTripleFila()],
+          })
+          .catch(() => {});
+
+        return;
       }
 
-      if (estaEnAlgunaFila(interaction.user.id)) {
-        return interaction.reply({
-          content:
-            "⚠️ Ya estás anotado en una fila. Salí primero con **Salir** antes de anotarte en otra.",
-          ephemeral: true,
-        });
+      if (estaEnAlgunaFila(userId)) {
+        return interaction
+          .followUp({
+            content:
+              "⚠️ Ya estás anotado en una fila. Salí primero con el botón **Salir**.",
+            ephemeral: true,
+          })
+          .catch(() => {});
       }
 
-      const slotKey =
+      const claveSlot =
         interaction.customId === "btn_f1"
           ? "f1"
           : interaction.customId === "btn_f2"
           ? "f2"
           : "f3";
+      const nombreFila =
+        interaction.customId === "btn_f1"
+          ? "Fila 1"
+          : interaction.customId === "btn_f2"
+          ? "Fila 2"
+          : "Fila 3";
 
-      const numeroFila =
-        slotKey === "f1" ? "Fila 1" : slotKey === "f2" ? "Fila 2" : "Fila 3";
+      fila[claveSlot].push(userId);
 
-      const jugadoresSlot = fila[slotKey] || [];
-
-      if (jugadoresSlot.length >= 2) {
-        return interaction.reply({
-          content: `❌ ${numeroFila} ya está completa (2/2).`,
-          ephemeral: true,
-        });
-      }
-
-      if (jugadoresSlot.includes(interaction.user.id)) {
-        return interaction.reply({
-          content: `⚠️ Ya estás anotado en ${numeroFila}.`,
-          ephemeral: true,
-        });
-      }
-
-      jugadoresSlot.push(interaction.user.id);
-      fila[slotKey] = jugadoresSlot;
-
-      if (jugadoresSlot.length < 2) {
-        await interaction.update({
+      await interaction.message
+        .edit({
           embeds: [crearEmbedFilaVividos(fila)],
           components: [botonesTripleFila()],
-        });
+        })
+        .catch(() => {});
 
-        return interaction.followUp({
-          content: `✅ Te anotaste en **${numeroFila}** (1/2). Esperando rival...`,
-          ephemeral: true,
-        });
-      }
+      if (fila[claveSlot].length < 2) return;
 
-      const [jugadorA, jugadorB] = jugadoresSlot;
-      fila[slotKey] = [];
+      const [jugadorA, jugadorB] = fila[claveSlot];
+      fila[claveSlot] = [];
 
-      await interaction.update({
-        embeds: [crearEmbedFilaVividos(fila)],
-        components: [botonesTripleFila()],
-      });
+      await interaction.message
+        .edit({
+          embeds: [crearEmbedFilaVividos(fila)],
+          components: [botonesTripleFila()],
+        })
+        .catch(() => {});
 
-      await interaction.followUp({
-        content: `⚔️ ¡Rival encontrado en **${numeroFila}**! <@${jugadorA}> vs <@${jugadorB}>. Creando sala privada...`,
-        ephemeral: true,
-      });
-
-      const categoria = interaction.guild.channels.cache.get(
-        CATEGORIA_VIVIDOS_ID
-      );
+      const guild = interaction.guild;
+      const categoria = guild.channels.cache.get(CATEGORIA_VIVIDOS_ID);
       if (!categoria) {
-        return interaction.followUp({
-          content:
-            "❌ No se encontró la categoría de Vividos configurada.",
-          ephemeral: true,
-        });
+        return interaction
+          .followUp({
+            content: "❌ No se encontró la categoría de Vividos.",
+            ephemeral: true,
+          })
+          .catch(() => {});
       }
 
       const permisos = [
         {
-          id: interaction.guild.id,
+          id: guild.roles.everyone.id,
           deny: [PermissionsBitField.Flags.ViewChannel],
         },
         {
@@ -6993,90 +7105,114 @@ client.on("interactionCreate", async (interaction) => {
           ],
         },
         {
-          id: INTER_VIVIDOS_ROLE_ID,
+          id: client.user.id,
           allow: [
             PermissionsBitField.Flags.ViewChannel,
             PermissionsBitField.Flags.SendMessages,
+            PermissionsBitField.Flags.ManageChannels,
             PermissionsBitField.Flags.ReadMessageHistory,
           ],
         },
       ];
 
-      const miembroA = await interaction.guild.members
-        .fetch(jugadorA)
-        .catch(() => null);
-      const miembroB = await interaction.guild.members
-        .fetch(jugadorB)
-        .catch(() => null);
-      const nombreA = miembroA?.user?.username || jugadorA;
-      const nombreB = miembroB?.user?.username || jugadorB;
-      const nombreCanal = `vivido-${nombreA}-${nombreB}`
-        .toLowerCase()
-        .replace(/[^a-z0-9-]/g, "-")
-        .slice(0, 95);
+      [
+        INTER_VIVIDOS_ROLE_ID,
+        STAFF_GLOBAL_FILAS_ROLE_ID,
+        NUEVO_STAFF_GLOBAL_ROLE_ID,
+      ].forEach((roleId) => {
+        if (roleId && guild.roles.cache.has(roleId)) {
+          permisos.push({
+            id: roleId,
+            allow: [
+              PermissionsBitField.Flags.ViewChannel,
+              PermissionsBitField.Flags.SendMessages,
+              PermissionsBitField.Flags.ReadMessageHistory,
+            ],
+            type: OverwriteType.Role,
+          });
+        }
+      });
 
-      const canalSala = await interaction.guild.channels.create({
+      const nombreCanal =
+        `vivido-${nombreFila.toLowerCase().replace(/\s+/g, "-")}-${randomInt(100, 999)}`;
+
+      const sala = await guild.channels.create({
         name: nombreCanal,
         type: ChannelType.GuildText,
-        parent: categoria,
+        parent: categoria.id,
         permissionOverwrites: permisos,
       });
 
-      const combate = {
-        jugadorA,
-        jugadorB,
+      const combateData = {
         equipoA: [jugadorA],
         equipoB: [jugadorB],
-        pozoTotal: 0,
-        aportes: {},
-        confirmados: new Set(),
-        estadoVivido: "APORTES",
+        jugadorA,
+        jugadorB,
         creadoEn: Date.now(),
         mensajeCombateId: null,
         esVivido: true,
+        estadoVivido: "APORTES",
+        aportes: {},
+        confirmados: new Set(),
+        pozoTotal: 0,
       };
 
-      const mensajeCombate = await canalSala.send({
+      const mensajeCombate = await sala.send({
         content: `<@${jugadorA}> <@${jugadorB}> <@&${INTER_VIVIDOS_ROLE_ID}>`,
-        embeds: [crearEmbedCombateVivido(combate)],
-        components: componentesVivido(combate),
+        embeds: [crearEmbedCombateVivido(combateData)],
+        components: componentesVivido(combateData),
       });
 
-      combate.mensajeCombateId = mensajeCombate.id;
-      combatesActivos.set(canalSala.id, combate);
-      await guardarSalaVividoDB(canalSala.id, combate);
+      combateData.mensajeCombateId = mensajeCombate.id;
+      combatesActivos.set(sala.id, combateData);
+      await guardarSalaVividoDB(sala.id, combateData);
+
+      await interaction
+        .followUp({
+          content: `✅ Sala de vivido creada: <#${sala.id}>`,
+          ephemeral: true,
+        })
+        .catch(() => {});
     }
   } catch (err) {
     console.error("❌ Error en interactionCreate:", err);
   }
 });
 
-// ===================== REGISTRO DE COMANDOS SLASH Y READY =====================
+// ===================== READY + REGISTRO DE SLASH COMMANDS =====================
 
-async function registrarComandosSlash() {
-  const comandos = [
+client.once("ready", async () => {
+  console.log(`✅ Bot conectado como ${client.user.tag}`);
+
+  const comandosSlash = [
     new SlashCommandBuilder()
       .setName("darcoins")
-      .setDescription("Agrega coins de vivido a un usuario (solo dueño)")
+      .setDescription(
+        "Agrega coins de Vividos a un usuario (solo dueño del servidor)"
+      )
       .addUserOption((opt) =>
         opt
           .setName("usuario")
-          .setDescription("Usuario a acreditar")
+          .setDescription("Usuario al que se le darán las coins")
           .setRequired(true)
       )
       .addIntegerOption((opt) =>
         opt
           .setName("cantidad")
-          .setDescription("Cantidad de coins a sumar")
+          .setDescription("Cantidad de coins a agregar")
           .setRequired(true)
+          .setMinValue(1)
       ),
+
     new SlashCommandBuilder()
       .setName("quitarcoins")
-      .setDescription("Quita coins de vivido a un usuario (solo dueño)")
+      .setDescription(
+        "Quita coins de Vividos a un usuario (solo dueño del servidor)"
+      )
       .addUserOption((opt) =>
         opt
           .setName("usuario")
-          .setDescription("Usuario al que quitarle coins")
+          .setDescription("Usuario al que se le quitarán las coins")
           .setRequired(true)
       )
       .addIntegerOption((opt) =>
@@ -7084,33 +7220,38 @@ async function registrarComandosSlash() {
           .setName("cantidad")
           .setDescription("Cantidad de coins a quitar")
           .setRequired(true)
+          .setMinValue(1)
       ),
+
     new SlashCommandBuilder()
       .setName("resetcoins")
       .setDescription(
-        "Resetea las coins de todos los usuarios a 0 (solo dueño)"
+        "Resetea todas las coins de Vividos a 0 (solo dueño del servidor)"
       ),
+
     new SlashCommandBuilder()
       .setName("rewards")
       .setDescription(
-        "Crea un sorteo de coins con botón para participar (solo dueño)"
+        "Inicia un sorteo de coins con botón para participar (solo dueño del servidor)"
       )
       .addIntegerOption((opt) =>
         opt
           .setName("coins")
-          .setDescription("Cantidad de coins de premio por ganador")
+          .setDescription("Cantidad de coins que ganará cada ganador")
           .setRequired(true)
+          .setMinValue(1)
       )
       .addIntegerOption((opt) =>
         opt
           .setName("tiempo")
           .setDescription("Duración del sorteo")
           .setRequired(true)
+          .setMinValue(1)
       )
       .addStringOption((opt) =>
         opt
           .setName("unidad")
-          .setDescription("Unidad de tiempo")
+          .setDescription("Unidad de tiempo (minutos u horas)")
           .setRequired(false)
           .addChoices(
             { name: "minutos", value: "minutos" },
@@ -7122,27 +7263,29 @@ async function registrarComandosSlash() {
           .setName("ganadores")
           .setDescription("Cantidad de ganadores (por defecto 1)")
           .setRequired(false)
+          .setMinValue(1)
       ),
   ].map((cmd) => cmd.toJSON());
 
-  const rest = new REST({ version: "10" }).setToken(process.env.DISCORD_TOKEN);
-  await rest.put(
-    Routes.applicationGuildCommands(client.user.id, GUILD_ID),
-    { body: comandos }
-  );
-}
-
-client.once("ready", async () => {
   try {
-    await registrarComandosSlash();
-    console.log("✅ Comandos slash registrados en el servidor.");
+    const rest = new REST({ version: "10" }).setToken(
+      process.env.DISCORD_TOKEN
+    );
+    await rest.put(
+      Routes.applicationGuildCommands(client.user.id, GUILD_ID),
+      { body: comandosSlash }
+    );
+    console.log(
+      "✅ Comandos slash (/darcoins, /quitarcoins, /resetcoins, /rewards) registrados en el servidor."
+    );
   } catch (err) {
     console.error("❌ Error registrando comandos slash:", err);
   }
-  console.log(`🤖 Bot conectado como ${client.user.tag}`);
 });
 
+// ===================== LOGIN =====================
+
 client.login(process.env.DISCORD_TOKEN).catch((err) => {
-  console.error("❌ Error crítico al iniciar sesión en Discord:", err);
+  console.error("❌ Error al iniciar sesión en Discord:", err);
   process.exit(1);
 });
