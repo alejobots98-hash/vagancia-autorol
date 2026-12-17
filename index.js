@@ -58,6 +58,9 @@ const supabase = createClient(
   }
 );
 
+const { crearBooster } = require("./booster");
+const booster = crearBooster(supabase);
+
 const client = new Client({
   intents: [
     GatewayIntentBits.Guilds,
@@ -1936,6 +1939,8 @@ client.on("messageDeleteBulk", (msgs) => {
 client.on("messageCreate", async (message) => {
   try {
     if (message.author.bot) return;
+
+    await booster.message(message);
 
     const rawArgs = message.content.trim().split(/\s+/);
     const comando = (rawArgs[0] || "").toLowerCase();
@@ -4506,6 +4511,8 @@ client.on("messageCreate", async (message) => {
 
 client.on("interactionCreate", async (interaction) => {
   try {
+    if (await booster.interaction(interaction)) return;
+
     // ===================== COMANDOS SLASH =====================
 
     if (interaction.isChatInputCommand()) {
