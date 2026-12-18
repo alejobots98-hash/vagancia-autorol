@@ -7756,7 +7756,7 @@ client.on("interactionCreate", async (interaction) => {
 
 async function registrarComandosSlash() {
   const comandos = [
-    ...booster.slash(),
+   ...(typeof booster?.slash === "function" ? (booster.slash() || []) : (Array.isArray(booster?.slash) ? booster.slash : [])),
     new SlashCommandBuilder()
       .setName("rewards")
       .setDescription(
