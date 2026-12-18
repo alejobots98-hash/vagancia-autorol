@@ -4867,7 +4867,7 @@ client.on("interactionCreate", async (interaction) => {
       }
 
       // --- SORTEO /SORTEO (CON COSTO EN COINS Y PREMIO PERSONALIZADO) ---
-      if (interaction.commandName === "sorteo") {
+      if (interaction.commandName === "sorteovg") {
         if (!puedeGestionarCoinsAdmin(interaction)) {
           return interaction.reply({
             content:
