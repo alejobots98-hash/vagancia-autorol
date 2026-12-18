@@ -7796,7 +7796,7 @@ async function registrarComandosSlash() {
       ),
 
     new SlashCommandBuilder()
-      .setName("sorteo")
+      .setName("sorteovg")
       .setDescription(
         "Crea un sorteo con premio personalizado donde se paga con coins (Solo Dueño)"
       )
