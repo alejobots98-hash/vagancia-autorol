@@ -141,7 +141,7 @@ function crearBotonesPanelBooster() {
       .setLabel("Buscar color")
       .setEmoji("🌈")
       .setStyle(ButtonStyle.Link)
-      .setURL("https://g.co/kgs/8Y2m8q"),
+      .setURL("https://www.google.com/search?q=color+picker"),
     new ButtonBuilder()
       .setCustomId("vg_booster_miembros")
       .setLabel("Miembros")
@@ -4811,8 +4811,12 @@ client.on("interactionCreate", async (interaction) => {
 
       // 3. Aplicar vista previa y crear/editar rol real
       if (interaction.isButton() && customIdStr === "vg_booster_aplicar") {
-        const borrador = borradoresBooster.get(interaction.user.id);
-        if (!borrador) {
+       const desc = interaction.message.embeds?.[0]?.description || "";
+        const mNombre = desc.match(/\*\*Nombre:\*\*\s*`([^`]+)`/);
+        const mC1 = desc.match(/\*\*Color principal:\*\*\s*`([^`]+)`/);
+        const mC2 = desc.match(/\*\*Segundo color \(degradado\):\*\*\s*`([^`]+)`/);
+
+        if (!mNombre || !mC1) {
           return interaction.update({
             content: "⚠️ La vista previa expiró, abrí **Diseñar rol** de nuevo.",
             embeds: [],
@@ -4823,7 +4827,9 @@ client.on("interactionCreate", async (interaction) => {
         await interaction.deferUpdate();
         borradoresBooster.delete(interaction.user.id);
 
-        const { nombre, c1, c2 } = borrador;
+        const nombre = mNombre[1].trim();
+        const c1 = mC1[1].trim();
+        const c2 = mC2 ? mC2[1].trim() : null;
         const actual = await obtenerRolBoosterDB(interaction.user.id).catch(
           () => null
         );
