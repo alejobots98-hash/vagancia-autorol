@@ -4919,60 +4919,80 @@ client.on("interactionCreate", async (interaction) => {
       }
 
       // 4. Emoji / Ícono del rol
-      if (interaction.isButton() && customIdStr === "vg_booster_emoji") {
-        const actual = await obtenerRolBoosterDB(interaction.user.id).catch(
-          () => null
-        );
-        const role = actual?.role_id
-          ? await interaction.guild.roles.fetch(actual.role_id).catch(() => null)
-          : null;
+      // 4. Emoji / Ícono del rol (vía Modal, sin escribir en el canal)
+        if (interaction.isButton() && customIdStr === "vg_booster_emoji") {
+          const actual = await obtenerRolBoosterDB(interaction.user.id).catch(
+            () => null
+          );
+          const role = actual?.role_id
+            ? await interaction.guild.roles.fetch(actual.role_id).catch(() => null)
+            : null;
 
-        if (!role) {
-          return interaction.reply({
-            content: "⚠️ Primero creá tu rol con **Diseñar rol**.",
-            ephemeral: true,
-          });
+          if (!role) {
+            return interaction.reply({
+              content: "⚠️ Primero creá tu rol con **Diseñar rol**.",
+              ephemeral: true,
+            });
+          }
+
+          const modal = new ModalBuilder()
+            .setCustomId("vg_booster_emoji_modal")
+            .setTitle("Ícono / Emoji de tu rol");
+
+          const inputEmoji = new TextInputBuilder()
+            .setCustomId("emoji_input")
+            .setLabel("Pegá el emoji, nombre o ID del emoji")
+            .setPlaceholder("Ej: <:fuego:1234567890> o 🔥 o 1234567890")
+            .setStyle(TextInputStyle.Short)
+            .setRequired(true);
+
+          modal.addComponents(new ActionRowBuilder().addComponents(inputEmoji));
+          return interaction.showModal(modal);
         }
 
-        await interaction.reply({
-          content:
-            "😄 Mandá **en este canal** el emoji que querés usar como ícono (tenés **30 segundos**). *Sirven emojis de cualquier servidor si tenés Nitro.*",
-          ephemeral: true,
-        });
+        if (
+          interaction.isModalSubmit() &&
+          customIdStr === "vg_booster_emoji_modal"
+        ) {
+          await interaction.deferReply({ ephemeral: true });
 
-        const collector = interaction.channel.createMessageCollector({
-          filter: (m) => m.author.id === interaction.user.id,
-          max: 1,
-          time: 30_000,
-        });
+          const actual = await obtenerRolBoosterDB(interaction.user.id).catch(
+            () => null
+          );
+          const role = actual?.role_id
+            ? await interaction.guild.roles.fetch(actual.role_id).catch(() => null)
+            : null;
 
-        collector.on("collect", async (m) => {
-          const raw = m.content.trim();
-          await m.delete().catch(() => {});
+          if (!role) {
+            return interaction.editReply(
+              "⚠️ No encontré tu rol. Crealo primero con **Diseñar rol**."
+            );
+          }
 
-          const customMatch = raw.match(/<a?:\w+:(\d+)>/);
+          const raw = interaction.fields.getTextInputValue("emoji_input").trim();
+          const matchCustom =
+            raw.match(/<a?:[^:]+:(\d+)>/) || raw.match(/^(\d{17,20})$/);
+
           try {
-            if (customMatch) {
-              const url = `https://cdn.discordapp.com/emojis/${customMatch[1]}.png`;
+            if (matchCustom) {
+              const emojiId = matchCustom[1];
+              const ext = raw.startsWith("<a:") ? "gif" : "png";
+              const url = `https://cdn.discordapp.com/emojis/${emojiId}.${ext}`;
               await role.setIcon(url);
             } else {
               await role.setUnicodeEmoji(raw);
             }
-            await interaction.followUp({
-              content: `✅ Ícono actualizado en <@&${role.id}>.`,
-              ephemeral: true,
-            });
-          } catch (err) {
-            await interaction.followUp({
-              content:
-                "❌ No pude poner ese ícono. Asegurate de que el servidor tenga nivel 2+ de boosts y que sea un emoji válido.",
-              ephemeral: true,
-            });
-          }
-        });
 
-        return;
-      }
+            return interaction.editReply(
+              `✅ ¡Listo! Se actualizó el ícono de tu rol <@&${role.id}>.`
+            );
+          } catch (err) {
+            console.error("❌ Error cambiando ícono del rol booster:", err);
+            return interaction.editReply(
+              "❌ No pude poner ese emoji. Asegurate de que el servidor tenga nivel de boost para íconos de rol y de haber pegado un emoji o ID válido."
+            );
+          }
+        }
 
       // 5. Ver miembros
       if (interaction.isButton() && customIdStr === "vg_booster_miembros") {
