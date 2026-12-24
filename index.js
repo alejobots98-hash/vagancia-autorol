@@ -4883,7 +4883,6 @@ client.on("interactionCreate", async (interaction) => {
             });
           }
         }
-        }
         // <-- la línea 4885 termina ahí, NO se borra
 
         const deudorRole = await interaction.guild.roles
