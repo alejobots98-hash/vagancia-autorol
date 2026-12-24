@@ -67,6 +67,7 @@ const client = new Client({
     GatewayIntentBits.GuildMessages,
     GatewayIntentBits.MessageContent,
     GatewayIntentBits.DirectMessages,
+    GatewayIntentBits.GuildMessageReactions, // <-- agregado
   ],
   partials: [Partials.Channel],
   makeCache: Options.cacheWithLimits({
@@ -74,7 +75,7 @@ const client = new Client({
     GuildMemberManager: 200,
     UserManager: 200,
     ThreadManager: 0,
-    ReactionManager: 0,
+    ReactionManager: 50, // <-- antes estaba en 0
     PresenceManager: 0,
   }),
 });
