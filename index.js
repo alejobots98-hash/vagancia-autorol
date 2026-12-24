@@ -4960,12 +4960,14 @@ const ahora = Date.now();
 
           collector.on("collect", async (reaction) => {
             try {
-              const emoji = reaction.emoji;
+             const emoji = reaction.emoji;
               if (emoji.id) {
                 const ext = emoji.animated ? "gif" : "png";
                 const url = `https://cdn.discordapp.com/emojis/${emoji.id}.${ext}`;
+                await role.setUnicodeEmoji(null).catch(() => {});
                 await role.setIcon(url);
               } else {
+                await role.setIcon(null).catch(() => {});
                 await role.setUnicodeEmoji(emoji.name);
               }
 
