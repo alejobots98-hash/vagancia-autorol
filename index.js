@@ -4920,6 +4920,7 @@ client.on("interactionCreate", async (interaction) => {
 
       // 4. Emoji / Ícono del rol
       // 4. Emoji / Ícono del rol (vía Modal, sin escribir en el canal)
+        // 4. Emoji / Ícono del rol (por reacción, 1 minuto, se borra solo)
         if (interaction.isButton() && customIdStr === "vg_booster_emoji") {
           const actual = await obtenerRolBoosterDB(interaction.user.id).catch(
             () => null
@@ -4935,19 +4936,63 @@ client.on("interactionCreate", async (interaction) => {
             });
           }
 
-          const modal = new ModalBuilder()
-            .setCustomId("vg_booster_emoji_modal")
-            .setTitle("Ícono / Emoji de tu rol");
+          await interaction.reply({
+            content:
+              "😄 Reaccioná al mensaje que acabo de mandar acá abajo con el emoji que querés para tu rol (tenés **1 minuto**).",
+            ephemeral: true,
+          });
 
-          const inputEmoji = new TextInputBuilder()
-            .setCustomId("emoji_input")
-            .setLabel("Pegá el emoji, nombre o ID del emoji")
-            .setPlaceholder("Ej: <:fuego:1234567890> o 🔥 o 1234567890")
-            .setStyle(TextInputStyle.Short)
-            .setRequired(true);
+          const msgReaccion = await interaction.channel.send({
+            content: `😄 <@${interaction.user.id}>, reaccioná a este mensaje con el emoji que querés usar en <@&${role.id}> *(tenés **1 minuto**, este mensaje se borra solo)*`,
+          });
 
-          modal.addComponents(new ActionRowBuilder().addComponents(inputEmoji));
-          return interaction.showModal(modal);
+          const collector = msgReaccion.createReactionCollector({
+            filter: (_reaction, user) => user.id === interaction.user.id,
+            max: 1,
+            time: 60_000, // 1 minuto
+          });
+
+          collector.on("collect", async (reaction) => {
+            try {
+              const emoji = reaction.emoji;
+              if (emoji.id) {
+                const ext = emoji.animated ? "gif" : "png";
+                const url = `https://cdn.discordapp.com/emojis/${emoji.id}.${ext}`;
+                await role.setIcon(url);
+              } else {
+                await role.setUnicodeEmoji(emoji.name);
+              }
+
+              await interaction.followUp({
+                content: `✅ ¡Listo! Se actualizó el ícono de tu rol <@&${role.id}>.`,
+                ephemeral: true,
+              });
+            } catch (err) {
+              console.error("❌ Error cambiando ícono del rol booster:", err);
+              await interaction.followUp({
+                content:
+                  "❌ No pude poner ese emoji. Revisá que el servidor tenga nivel de boost para íconos de rol.",
+                ephemeral: true,
+              });
+            } finally {
+              await msgReaccion.delete().catch(() => {});
+            }
+          });
+
+          collector.on("end", async (collected, reason) => {
+            if (reason === "time" && collected.size === 0) {
+              await msgReaccion.delete().catch(() => {});
+              await interaction
+                .followUp({
+                  content:
+                    "⏰ Se acabó el **1 minuto** para elegir el emoji. Volvé a apretar **Ícono / Emoji** cuando quieras.",
+                  ephemeral: true,
+                })
+                .catch(() => {});
+            }
+          });
+
+          return;
         }
 
         if (
