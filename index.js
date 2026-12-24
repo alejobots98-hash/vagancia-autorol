@@ -4654,7 +4654,7 @@ client.on("messageCreate", async (message) => {
 });
 
 // ===================== INTERACCIONES =====================
-
+const boosterEditCooldown = new Map();
 client.on("interactionCreate", async (interaction) => {
   try {
     // ===================== INTERACCIONES BOOSTER ROLES =====================
@@ -4936,12 +4936,17 @@ client.on("interactionCreate", async (interaction) => {
               ephemeral: true,
             });
           }
-
-          await interaction.reply({
-            content:
-              "😄 Reaccioná al mensaje que acabo de mandar acá abajo con el emoji que querés para tu rol (tenés **1 minuto**).",
-            ephemeral: true,
-          });
+const ahora = Date.now();
+          const expira = boosterEditCooldown.get(interaction.user.id) || 0;
+          if (ahora < expira) {
+            const faltanSeg = Math.ceil((expira - ahora) / 1000);
+            return interaction.reply({
+              content: `⏳ Esperá **${faltanSeg}s** antes de volver a editar tu rol.`,
+              ephemeral: true,
+            });
+          }
+          boosterEditCooldown.set(interaction.user.id, ahora + 180_000); // 3 minutos
+          await interaction.deferUpdate();
 
           const msgReaccion = await interaction.channel.send({
             content: `😄 <@${interaction.user.id}>, reaccioná a este mensaje con el emoji que querés usar en <@&${role.id}> *(tenés **1 minuto**, este mensaje se borra solo)*`,
