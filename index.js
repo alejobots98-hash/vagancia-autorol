@@ -4883,6 +4883,26 @@ client.on("interactionCreate", async (interaction) => {
             });
           }
         }
+        }
+        // <-- la línea 4885 termina ahí, NO se borra
+
+        const deudorRole = await interaction.guild.roles
+          .fetch(DEUDOR_ROLE_ID)
+          .catch(() => null);
+
+        if (role && deudorRole) {
+          const targetPos = Math.max(1, deudorRole.position - 1);
+          await interaction.guild.roles
+            .setPositions([{ role: role.id, position: targetPos }])
+            .then(() =>
+              console.log(
+                `✅ Rol ${role.name} movido a posición ${targetPos} (debajo de no borrar)`
+              )
+            )
+            .catch((e) =>
+              console.error("❌ No pude mover el rol booster:", e)
+            );
+        }
 
         await guardarRolBoosterDB({
           user_id: String(interaction.user.id),
